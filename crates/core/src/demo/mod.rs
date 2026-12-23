@@ -4,6 +4,7 @@
 
 mod calendar;
 mod data;
+mod emoji;
 mod image;
 mod info;
 mod mail;
@@ -21,7 +22,7 @@ use crate::model::{
   Attachment, AttachmentKind, CardAction, Chip, ChipKind, Command, Connection, DndFor, DndSchedule, DndSchedules,
   Event, Group, GroupId, GroupKind, MailCompose, MailReply, Mailbox, McpConfig, McpStatus, Message, Micros, MyStatus,
   Notify, PersonStatus, Placement, Quote, Quoting, Reaction, ReadReceipt, SearchHit, SectionId, Shortcut, Snippet,
-  User,
+  User, toggle_reaction,
 };
 use data::{APPROVE, BUILD_BOT, CANCEL, ME, World};
 
@@ -117,6 +118,11 @@ fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
     return image::photo(url)
       .map(|photo| photo.bytes.to_vec())
       .ok_or_else(|| "The demo has no such photo.".into());
+  }
+  if url.starts_with("demo:emoji/") {
+    return emoji::image(url)
+      .map(<[u8]>::to_vec)
+      .ok_or_else(|| "The demo has no such emoji.".into());
   }
   if let Some(name) = url.strip_prefix("demo:file/") {
     return Ok(mail::file(name).map_or_else(|| data::file_body(name).into_bytes(), <[u8]>::to_vec));
@@ -300,6 +306,12 @@ impl Demo {
       Command::Close => self.open = None,
       Command::LoadOlder(group) => self.load_older(&group),
       Command::LoadNewer(group) => self.load_newer(&group),
+      Command::LoadThread { group, topic } => {
+        // Demo pages already include whole topics.
+        if self.messages(&group).iter().any(|message| message.topic_id == topic) {
+          self.emit_history(&group, 0, None);
+        }
+      },
       Command::Jump { group, message_id, .. } => self.jump(group, &message_id),
       Command::Search { query, group } => self.search(query, group),
       Command::LoadShortcut { shortcut, cursor } => self.shortcut(shortcut, cursor.is_some()),
@@ -348,10 +360,12 @@ impl Demo {
       Command::Star { group, message_id, starred, .. } => {
         self.change_message(&group, &message_id, |message| message.starred = starred);
       },
-      Command::React { group, message_id, emoji, add, .. } => {
-        self.change_message(&group, &message_id, |message| react(&mut message.reactions, &emoji, add));
+      Command::React { group, message_id, reaction, add, .. } => {
+        self.change_message(&group, &message_id, |message| {
+          toggle_reaction(&mut message.reactions, &reaction, true, add);
+        });
       },
-      Command::LoadReactors { group, message_id, emoji, .. } => self.load_reactors(group, message_id, emoji),
+      Command::LoadReactors { group, message_id, reaction, .. } => self.load_reactors(group, message_id, reaction),
       Command::LoadMembers(group) => self.load_members(group),
       Command::LoadInfo(group) => self.load_info(group),
       Command::AddMembers { group, user_ids } => self.add_members(group, user_ids),
@@ -602,7 +616,7 @@ impl Demo {
   }
 
   fn messages(&self, group: &GroupId) -> &[Arc<Message>] {
-    self.histories.get(group).map_or(&[], Vec::as_slice)
+    self.histories.get(group).map_or_default(Vec::as_slice)
   }
 
   /// Moves `index` back to the first message of its topic, so a page never starts inside a thread.
@@ -770,7 +784,7 @@ impl Demo {
   }
 
   /// Changes one conversation and tells the UI when something changed. A hidden or blocked conversation never counts
-  /// as unread, and the mention mark follows the messages held, as in the engine.
+  /// as unread, and the marks of its unread messages follow the messages held, as in the engine.
   fn update_group(&mut self, id: &GroupId, change: impl FnOnce(&mut Group)) {
     let Some(group) = self.groups.get_mut(id) else {
       return;
@@ -780,14 +794,8 @@ impl Demo {
     if group.hidden || group.blocked {
       group.unread = false;
     }
-    // The demo holds every message, so they alone decide the mark.
-    let read = group.last_read_time;
-    group.mentioned = group.unread
-      && self.histories.get(id).is_some_and(|list| {
-        list
-          .iter()
-          .any(|message| message.time > read && message.sender_id != ME && message.mentions(ME))
-      });
+    // The demo holds every message, so they alone decide the marks.
+    data::settle_unread(group, self.histories.get(id).map_or(&[], Vec::as_slice));
     if *group != before {
       let group = group.clone();
       self.emit(Event::GroupUpsert(group));
@@ -1164,14 +1172,14 @@ impl Demo {
   }
 
   /// Who reacted, made up from the conversation's members (`reactor_ids`).
-  fn load_reactors(&self, group: GroupId, message_id: String, emoji: String) {
-    let reaction = self
+  fn load_reactors(&self, group: GroupId, message_id: String, reaction: Reaction) {
+    let held = self
       .held(&group, &message_id)
-      .and_then(|message| message.reactions.iter().find(|reaction| reaction.emoji == emoji).cloned());
+      .and_then(|message| message.reactions.iter().find(|held| held.same_emoji(&reaction)).cloned());
     let members = self.members.get(&group).map_or(&[][..], Vec::as_slice);
-    let users = reaction
-      .map_or_else(Vec::new, |reaction| {
-        reactor_ids(members, &reaction, &format!("{message_id}{emoji}"))
+    let users = held
+      .map_or_else(Vec::new, |held| {
+        reactor_ids(members, &held, &format!("{message_id}{}", held.emoji))
       })
       .iter()
       .filter_map(|id| {
@@ -1185,7 +1193,7 @@ impl Demo {
     self.emit(Event::Reactors {
       group,
       message_id,
-      emoji,
+      reaction,
       users: Some(Arc::new(users)),
     });
   }
@@ -1286,6 +1294,7 @@ impl Demo {
       last_read_time: now_micros(),
       unread: false,
       mentioned: false,
+      unread_kinds: crate::model::UnreadKinds::default(),
       pinned: false,
       muted: false,
       notify: Notify::All,
@@ -1332,31 +1341,6 @@ fn reactor_ids(members: &[String], reaction: &Reaction, seed: &str) -> Vec<Strin
   let rest = wanted.saturating_sub(ids.len()).min(others.len());
   ids.extend(others.iter().cycle().skip(start).take(rest).map(|id| (*id).clone()));
   ids
-}
-
-/// The signed-in user's reaction toggled on a message.
-fn react(reactions: &mut Vec<Reaction>, emoji: &str, add: bool) {
-  match (reactions.iter().position(|reaction| reaction.emoji == emoji), add) {
-    (Some(index), true) => {
-      if let Some(reaction) = reactions.get_mut(index).filter(|reaction| !reaction.mine) {
-        reaction.count += 1;
-        reaction.mine = true;
-      }
-    },
-    (None, true) => reactions.push(Reaction {
-      emoji: emoji.into(),
-      count: 1,
-      mine: true,
-    }),
-    (Some(index), false) => {
-      if let Some(reaction) = reactions.get_mut(index).filter(|reaction| reaction.mine) {
-        reaction.count = reaction.count.saturating_sub(1);
-        reaction.mine = false;
-      }
-      reactions.retain(|reaction| reaction.count > 0);
-    },
-    (None, false) => {},
-  }
 }
 
 /// A reply someone sends back, in rotation.

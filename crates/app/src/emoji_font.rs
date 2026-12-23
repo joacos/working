@@ -1,14 +1,15 @@
-//! The font emoji are drawn with. On Linux GPUI draws text with cosmic-text and swash, which cannot draw `COLRv1` color
-//! fonts, Fedora's only color emoji font: the app bundles Noto Color Emoji (CBDT bitmaps, which swash draws) as the
-//! family `Working Emoji` and names that family on emoji itself (`docs/workarounds.md`). Elsewhere every function
-//! here leaves the text as it is, and the system's text stack picks the emoji font.
+//! The font emoji are drawn with. On Linux cosmic-text ignores the emoji variation selector, so `❤️` draws as the
+//! interface font's black heart unless its run names an emoji family, and GPUI loads a family by name only when it has
+//! a glyph for `m`, which system emoji fonts lack. The app bundles Noto Color Emoji with that glyph as the family
+//! `Working Emoji` and names it on emoji itself (`docs/workarounds.md`). Elsewhere every function here leaves the text
+//! as it is, and the system's text stack picks the emoji font.
 
 use std::ops::Range;
 
 use gpui_kit::*;
 
 /// The bundled emoji font's family: Noto Color Emoji renamed by `scripts/emoji-font.sh`, so an installed font cannot
-/// shadow it, with a glyph for `m`, without which GPUI does not load a family by name.
+/// shadow it, with a glyph for `m`, which GPUI requires of a run's primary family.
 #[cfg(target_os = "linux")]
 const FAMILY: &str = "Working Emoji";
 
@@ -109,8 +110,25 @@ fn ranges(text: &str) -> Vec<Range<usize>> {
     .collect()
 }
 
+/// Lay search hits over styled text without losing the runs on either side or the font, underline, or weight inside.
+pub fn overlay_highlights(
+  base: &[(Range<usize>, HighlightStyle)],
+  hits: &[(Range<usize>, HighlightStyle)],
+) -> Vec<(Range<usize>, HighlightStyle)> {
+  pieces(base, hits)
+    .into_iter()
+    .filter_map(|piece| {
+      let style = match (holder(base, &piece), holder(hits, &piece)) {
+        (Some(style), Some(hit)) => style.highlight(*hit),
+        (Some(style), None) | (None, Some(style)) => *style,
+        (None, None) => return None,
+      };
+      Some((piece, style))
+    })
+    .collect()
+}
+
 /// Every boundary of `a` and `b`, sorted, as consecutive pairs.
-#[cfg(target_os = "linux")]
 fn pieces<T, U>(a: &[(Range<usize>, T)], b: &[(Range<usize>, U)]) -> Vec<Range<usize>> {
   let mut bounds: Vec<usize> = a
     .iter()
@@ -124,7 +142,6 @@ fn pieces<T, U>(a: &[(Range<usize>, T)], b: &[(Range<usize>, U)]) -> Vec<Range<u
 }
 
 /// The entry of `ranges` (sorted, not overlapping) that holds `piece`, which crosses none of their boundaries.
-#[cfg(target_os = "linux")]
 fn holder<'a, T>(ranges: &'a [(Range<usize>, T)], piece: &Range<usize>) -> Option<&'a T> {
   let ix = ranges.partition_point(|(range, _)| range.end <= piece.start);
   ranges

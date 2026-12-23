@@ -8,8 +8,8 @@ members = ["crates/core", "crates/meet", "crates/app"]
 # CARGO_PKG_VERSION. Library crates in the workspace carry neither.
 [workspace.package]
 edition = "2024"
-rust-version = "1.100.0"
-version = "0.28.0"
+rust-version = "1.100.1"
+version = "0.29.0"
 description = "Native Google Chat client for macOS, Linux, and Windows"
 license = "MIT"
 repository = "https://github.com/felipefdl/working"
@@ -30,8 +30,8 @@ dispatch2 = { version = "0.3", default-features = false, features = ["std", "obj
 emojis = "0.9.1"
 flate2 = "1"
 flume = "0.12"
-gpui-kit = { version = "0.13", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
-gpui-webview = { version = "0.13", default-features = false, features = ["gpui-fast"] }
+gpui-kit = { version = "1.1", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
+gpui-webview = { version = "1.1", default-features = false, features = ["gpui-fast"] }
 http-body-util = "0.1"
 iana-time-zone = "0.1"
 jiff = "1"
@@ -56,12 +56,15 @@ prost-build = "0.14"
 pulldown-cmark = { version = "0.13", default-features = false }
 rand = "0.10"
 regex = "1"
-rtc = "0.21"
+rodio = { version = "0.23", default-features = false, features = ["playback"] }
+rtc = "0.21.5"
 rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1_smol = "1"
 soup3 = "0.5"
+symphonia = { version = "0.6.1", features = ["aac", "alac", "isomp4", "mp3"] }
+symphonia-adapter-libopus = "0.3"
 tempfile = "3.27"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs"] }
 tracing = "0.1"
@@ -70,7 +73,7 @@ unicode-segmentation = "1.13"
 urlencoding = "2"
 url = "2"
 vpx-rs = "0.2"
-webrtc = "0.21"
+webrtc = "0.21.5"
 webkit2gtk = { version = "2.0.1", features = ["v2_38"] }
 webview2-com = "0.39"
 windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_System_WinRT"] }
@@ -79,6 +82,7 @@ winresource = { version = "0.1.34", default-features = false }
 wreq = { version = "0.16", default-features = false, features = ["tokio-rt", "cookies", "gzip", "brotli", "deflate", "zstd", "query"] }
 wreq-util = "0.2"
 wry = "0.57.3"
+wsola = "0.3"
 x11rb = { version = "0.14", features = ["screensaver"] }
 zbus = { version = "6.3", default-features = false, features = ["default-rt"] }
 
@@ -173,4 +177,5 @@ print_stderr = "deny"
 dbg_macro = "deny"
 await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"
+await_holding_invalid_type = "deny"
 allow_attributes_without_reason = "deny"

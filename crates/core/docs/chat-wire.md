@@ -80,6 +80,12 @@ Shapes come from the web client's code; the `CreateSpace` request was captured f
 | `tombstone_level` and `tombstone_in_dms_and_ufrs_level` | both | neither: tombstones left out; `tombstone_level` alone: `list_topics` answers 500 for some spaces |
 | `manager_role_level` (56, name is ours) | FULLY_SUPPORTED | `list_members` reports a manager as `ROLE_MEMBER` (3), so a manager write looks like it did nothing |
 
+- A webhook message names itself on `Message.app_profile` (field 16: `displayname`, `avatar_url`); `creator` stays the generic bot. A quote does the same on `QuotedMessageMetadata.app_profile` (field 9).
+- A membership system line is built from the `MEMBERSHIP_CHANGED` annotation (`initiator_profile`, `affected_member_profiles`); the server's `text_body` is the generic "Updated room membership."
+- A custom emoji is U+FFFD in `text_body` with a `CUSTOM_EMOJI` annotation (range start 0 length 1). The image is `ephemeral_url` when present, else `https://chat.google.com/api/get_custom_emoji_image?custom_emoji_read_token=` plus the token and `&sz=s64`. `update_reaction` and `list_reactors` send the custom emoji's uuid, shortcode, and read token.
+  - `Message::text` shows the shortcode in place of the placeholder, and `SpanKind::CustomEmoji::wire` keeps the placeholder and the annotation. An annotation that overlaps one before it, or reaches outside the text, is left out.
+  - An edit sends the kept annotation back over the placeholder, with every offset counted on the text sent (`convert::edited_body`). `markup::reparse` finds the emoji by whole shortcode: one that was changed or removed goes out as text, and so does a shortcode typed beside the ones the message had.
+  - A quote or forward sends the original's id, not its text, so nothing of its emoji goes out.
 - Tombstones: a deleted message comes in `list_topics` as `Message.tombstone_metadata` (field 32; no text, no creator; type 1 for author-deleted), which `convert::message` makes a system line.
 - A tombstone's topic has `sort_time` zero, so `convert::topic_time` sorts it by `create_time_usec`.
 - `MessageDeletedEvent.tombstone_message` replaces a held message (not seen live).
@@ -108,6 +114,8 @@ Shapes come from the web client's code; the `CreateSpace` request was captured f
 ## Reactors (`Command::LoadReactors`)
 
 - `list_reactors` via `Http::api`: `ListReactorsRequest` with the message id and emoji (`engine::wire_message_id`, `wire_emoji`, as `Command::React`), followed while `next_page_token` is non-empty.
+- Both commands carry the `Reaction` the asker saw, so neither needs the message in a loaded history. A custom emoji goes as uuid, shortcode, and read token; one without its uuid or token (`Reaction::is_known`) is refused before the request and before the reaction shows, never sent as Unicode.
+- A stream event that leaves out a custom emoji's uuid, token, or image keeps the ones held.
 - Each reactor is a bare `UserId` resolved from the users map; unknown ids looked up with `fetch_users`; people without a name left out; the signed-in user listed when they reacted.
 - One `Event::Reactors` per command, server order, `users: None` on failure (cause to the log). Not on disk.
 - Demo: `count` members, demo user first exactly when `Reaction::mine` (`demo::reactor_ids`).
@@ -119,18 +127,26 @@ Shapes come from the web client's code; the `CreateSpace` request was captured f
   - A thread reply is `create_message` on the topic in every kind and comes back as `is_inline_reply`.
   - `get_group_scoped_capabilities` was not decoded (a guessed request answered 400).
   - Demo: a thread in Riley's DM; answers a DM or group chat reply in its thread.
-- `Group::mentioned` (unread activity mentions the user, `Message::mentions`) has no wire signal: `convert::group` yields false and the engine keeps it.
+- `list_topics` with `TOTAL_MESSAGE_COUNTS` returns a starter and a preview of the newest replies (up to 20 read and 1,000 unread). `TopicReadState.total_message_count` includes the starter and tombstones. `unread_message_count` belongs to the thread. Neither `read_message_count` nor `contains_more_unread_replies` tells how many replies are missing.
+  - Opening a partial thread (`LoadThread`), or reading it through MCP, requests `list_messages` with the **topic id** and the total as `page_size`. It starts with the starter, oldest first. A sort-time anchor can select a different thread.
+  - The app fills the gap up to the first reply already held. A refresh can reuse that prefix if the same reply still joins it to the preview. The topic's sort time remains the history cursor, not the starter's position on screen.
+- `Group::mentioned` (unread activity mentions the user, `Message::mentions`) and `Group::unread_kinds` (`direct` by name, `main` not a thread reply, `followed` a reply in a followed thread) say what the unread messages are.
+  - The list tells part of it (`convert::group`): its last message, when unread and from someone else, and `followed` from `GroupReadState.unread_subscribed_topic_count`. The engine keeps the rest.
   - Every group change goes through `Engine::update_group`, `upsert_listed`, or `rebuild_groups`, all ending in `engine::settle_mention`:
-    - false while read;
-    - else a loaded held history reaching back past `last_read_time` decides alone (a message from someone else, newer than the cursor, mentioning the user);
-    - short of one, the flag the stream set stays while the read cursor does not move.
-  - A history page that changes it publishes the group (`Event::GroupUpsert`).
+    - nothing while read;
+    - else a loaded held history reaching back past `last_read_time` decides alone (messages from someone else, newer than the cursor), except that it only adds to `followed`;
+    - short of one, what the stream, the list, and the search told stays while the read cursor does not move on.
+  - A history page that changes them publishes the group (`Event::GroupUpsert`).
+  - Followed threads: `list_topics` labels them in `Topic.topic_read_state.topic_label_id` (`THREAD_FOLLOWED`) beside the thread's own `last_read_time`; `History::follows` holds both.
+    - A new reply in a thread no page told of loads the conversation's newest page, only when the setting is Main conversations or Mentions and nothing else marks the conversation (`engine::needs_follow`).
+    - `TopicViewedEvent`, `TopicLabelEvent`, and `GroupUnreadSubscribedTopicCountUpdatedEvent` update what is held. They come from the schema and were not seen live.
+    - The field was present and zero in spaces with no unread followed replies. The meaning of a positive count is inferred from the field name.
   - `Engine::seed_mentions` runs once the list is in at startup, after `Command::Connect`, and after the stream returns from offline (`sync_world_and_mentions`). It reads the newest page of the Mentions search once (no paging; leaves the shortcut's hits, cursor, and `mentions.json` alone) and marks through `update_group` each listed unread conversation with a hit from someone else newer than its `last_read_time` (`engine::seeds_mention`).
-  - The Mentions search answers direct @mentions only, never @all. An @all that arrived while the app was closed shows only through the conversation's history.
+  - The Mentions search answers direct @mentions only, never @all. An @all that arrived while the app was closed shows only as the list's last message or through the conversation's history.
 - History prefetch (`Engine::prefetch_histories`; order in `engine::prefetch_order`): at startup from the cached list, once the list is in, and after `Command::Connect`; three `list_topics` at a time.
   - Cap `PREFETCH_MAX` = `HELD_HISTORIES`, since each one past what memory holds pushes an earlier prefetched history out.
-  - Each page settles the mark through `refresh_history`'s `settle_held_mention`. An unread conversation past the cap shows an @all only once its history loads.
-  - The probe prints counts of listed, unread, muted, mentioned conversations and arrived histories. The demo derives the mark from its messages.
+  - Each page settles the marks through `refresh_history`'s `settle_held_mention`. An unread conversation past the cap shows an @all that is not its last message only once its history loads.
+  - The probe prints counts of listed, unread, muted, mentioned conversations and arrived histories. The demo derives the marks from its messages; its user follows the threads they wrote in.
 
 ## Conversation actions
 
