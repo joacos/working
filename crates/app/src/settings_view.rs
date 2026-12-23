@@ -520,7 +520,8 @@ impl SettingsView {
     }
   }
 
-  /// Calendar, Meet, and Mail, each on or off as a whole.
+  /// Calendar, Meet, and Mail, each on or off as a whole. Chat has no switch here: only `Settings::chat` in the
+  /// settings file turns it on.
   fn features(settings: &Settings) -> Div {
     let feature =
       |id: &'static str, title: &'static str, detail: &'static str, on: bool, first: bool, flip: fn(&mut Settings)| {
@@ -1051,28 +1052,30 @@ impl SettingsView {
 
   /// How the window is arranged: the layout and its sidebar, which conversations the list shows, and the view buttons.
   /// `per_row` is how many layout cards share a row: all of them when the pane is wide enough, else two.
+  /// The layouts, the conversation list, and the view buttons are Chat's: without it only the sidebar's rows stay.
   fn layout(&self, settings: Settings, per_row: usize) -> Div {
-    v_flex()
-      .gap_5()
-      .child(Self::group(
-        "Layout",
-        Self::card()
-          // Whole rows rather than a wrap, so no card is left on a row by itself.
-          .child(
-            v_flex().gap_4().py_4().children(Layout::ALL.chunks(per_row).map(|cards| {
-              h_flex()
-                .gap(px(LAYOUT_CARD_GAP))
-                .children(cards.iter().map(|value| Self::layout_option(*value, settings.layout)))
-            })),
+    let chat = settings.chat;
+    // Whole rows rather than a wrap, so no card is left on a row by itself.
+    let layouts = chat.then(|| {
+      v_flex().gap_4().py_4().children(Layout::ALL.chunks(per_row).map(|cards| {
+        h_flex()
+          .gap(px(LAYOUT_CARD_GAP))
+          .children(cards.iter().map(|value| Self::layout_option(*value, settings.layout)))
+      }))
+    });
+    let sidebar = v_flex().gap_5().child(Self::group(
+      "Layout",
+      Self::card()
+        .children(layouts)
+        .child(
+          Self::row(
+            "Auto-hide sidebar",
+            "Keep the sidebar closed until the pointer reaches the window's edge. Right-clicking the top bar's \
+               sidebar button does the same.",
+            !chat,
           )
           .child(
-            Self::row(
-              "Auto-hide sidebar",
-              "Keep the sidebar closed until the pointer reaches the window's edge. Right-clicking the top bar's \
-               sidebar button does the same.",
-              false,
-            )
-            .child(Self::toggle("sidebar-autohide", settings.sidebar == SidebarMode::AutoHide).on_click(|_, _, cx| {
+            Self::toggle("sidebar-autohide", settings.sidebar == SidebarMode::AutoHide).on_click(|_, _, cx| {
               Settings::update(cx, |settings| {
                 settings.sidebar = if settings.sidebar == SidebarMode::AutoHide {
                   SidebarMode::Open
@@ -1080,17 +1083,22 @@ impl SettingsView {
                   SidebarMode::AutoHide
                 };
               });
-            })),
-          )
-          .child(
-            Self::row(
-              "Sidebar position",
-              "Which side of the window the sidebar, or the list, sits on. Drag its inner edge to resize it.",
-              false,
-            )
-            .child(Self::side_picker(settings.sidebar_side)),
+            }),
           ),
-      ))
+        )
+        .child(
+          Self::row(
+            "Sidebar position",
+            "Which side of the window the sidebar, or the list, sits on. Drag its inner edge to resize it.",
+            false,
+          )
+          .child(Self::side_picker(settings.sidebar_side)),
+        ),
+    ));
+    if !chat {
+      return sidebar;
+    }
+    sidebar
       .child(Self::group(
         "Conversation list",
         Self::card().child(
@@ -1925,9 +1933,8 @@ impl SettingsView {
   }
 
   fn agents(&self, settings: Settings, cx: &mut Context<Self>) -> Div {
-    let out = v_flex()
-      .gap_5()
-      .child(Self::tools_group(
+    let chat = settings.chat.then(|| {
+      Self::tools_group(
         &settings,
         Tools::Chat,
         "Chat",
@@ -1937,7 +1944,11 @@ impl SettingsView {
           "Let agents send messages",
           "Adds a tool that posts as you. Without it agents only read.",
         )),
-      ))
+      )
+    });
+    let out = v_flex()
+      .gap_5()
+      .children(chat)
       .child(Self::tools_group(
         &settings,
         Tools::Mail,
@@ -2079,7 +2090,7 @@ impl SettingsView {
     };
     // A group whose feature is off is not served, whatever its switches say.
     let feature = match tools {
-      Tools::Chat => true,
+      Tools::Chat => settings.chat,
       Tools::Mail => settings.mail,
       Tools::Calendar => settings.calendar,
       Tools::Meet => settings.meet,
@@ -2154,6 +2165,10 @@ impl Render for SettingsView {
           .child(icon(Icon::X, 15., MUTED)),
       );
     for section in Section::ALL {
+      // How messages look: nothing to set without Chat.
+      if !settings.chat && section == Section::Messages {
+        continue;
+      }
       let selected = section == self.section;
       sections = sections.child(
         h_flex()

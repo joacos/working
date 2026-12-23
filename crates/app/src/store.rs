@@ -792,7 +792,8 @@ impl Store {
       section_sort: std::collections::BTreeMap::new(),
       show_mentions: true,
       show_starred: true,
-      features: Features::default(),
+      // Everything, as `sidebar` above, until `sync_settings` takes the settings.
+      features: Features { chat: true, ..Features::default() },
       event_reminders: true,
       watching_events: false,
       // The web app keeps Meetings folded at the bottom.
@@ -1452,6 +1453,9 @@ impl Store {
   /// A desktop notification for someone else's new message, when the conversation's Google Chat setting asks
   /// for one and the user is not already looking at it.
   fn notify_incoming(&mut self, message: &Message, window: &Window, cx: &App) {
+    if !self.features.chat {
+      return;
+    }
     let Some(conv) = self.groups.get(&message.group) else {
       return;
     };
@@ -1549,7 +1553,9 @@ impl Store {
   fn rebuild(&mut self) {
     let mut every: Vec<Arc<Conv>> = self.groups.values().cloned().collect();
     every.sort_by(|a, b| b.g.sort_time.cmp(&a.g.sort_time).then_with(|| a.g.name.cmp(&b.g.name)));
-    self.all = every.iter().filter(|conv| listed(&conv.g)).cloned().collect();
+    // Without Chat nothing lists or counts a conversation.
+    let chat = self.features.chat;
+    self.all = every.iter().filter(|conv| chat && listed(&conv.g)).cloned().collect();
     self.every = every;
     // A conversation that is gone (left, or deleted) is no place to search.
     if self.search_scope.as_ref().is_some_and(|scope| !self.groups.contains_key(scope)) {
@@ -1704,11 +1710,13 @@ impl Store {
     }
     let mut items = vec![SidebarItem::Header(Section::Shortcuts)];
     if !self.collapsed.contains(&Section::Shortcuts) {
-      items.push(SidebarItem::Home);
-      if self.show_mentions {
+      if self.features.chat {
+        items.push(SidebarItem::Home);
+      }
+      if self.features.chat && self.show_mentions {
         items.push(SidebarItem::Shortcut(Shortcut::Mentions));
       }
-      if self.show_starred {
+      if self.features.chat && self.show_starred {
         items.push(SidebarItem::Shortcut(Shortcut::Starred));
       }
       if self.features.calendar {
@@ -1720,6 +1728,10 @@ impl Store {
       if self.features.mail {
         items.push(SidebarItem::Mail);
       }
+    }
+    if !self.features.chat {
+      self.sidebar = items;
+      return;
     }
     let mut by_section: HashMap<&Section, Vec<&Arc<Conv>>> = HashMap::new();
     for conv in &self.all {
@@ -1921,7 +1933,7 @@ impl Store {
   pub fn sync_settings(&mut self, cx: &mut Context<Self>) {
     let settings = cx.global::<Settings>();
     if settings.list_sort == self.list_sort
-      && settings.layout == self.layout
+      && settings.shown_layout() == self.layout
       && settings.list_window == self.list_window
       && settings.section_sort == self.section_sort
       && settings.show_mentions == self.show_mentions
@@ -1931,9 +1943,9 @@ impl Store {
     {
       return;
     }
-    let layout_changed = settings.layout != self.layout;
+    let layout_changed = settings.shown_layout() != self.layout;
     self.list_sort = settings.list_sort;
-    self.layout = settings.layout;
+    self.layout = settings.shown_layout();
     self.list_window = settings.list_window;
     self.section_sort = settings.section_sort.clone();
     self.show_mentions = settings.show_mentions;
@@ -1957,8 +1969,9 @@ impl Store {
     if !shows(&self.view, self.features) {
       self.go_home(cx);
     }
-    self.rebuild_sidebar();
-    self.rebuild_lists();
+    // The sidebar and the lists too.
+    self.rebuild();
+    self.count_badge();
     cx.notify();
   }
 
@@ -2016,7 +2029,7 @@ impl Store {
   /// Opens the one-to-one chat with a person or app, as clicking their name or a mention of them asks. Without one
   /// yet, the core creates it and answers `Event::OpenChat`.
   pub fn open_person(&mut self, user_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-    if user_id.is_empty() || user_id == self.me_id() {
+    if !self.features.chat || user_id.is_empty() || user_id == self.me_id() {
       return;
     }
     let existing = self.groups.values().find_map(|conv| {
@@ -2032,6 +2045,9 @@ impl Store {
   /// Shows the chat the core is creating (`Event::ChatStarting`) before it exists: an empty conversation that sends
   /// nothing, which `finish_starting` turns into the real one.
   fn show_starting(&mut self, group: Group, window: &mut Window, cx: &mut Context<Self>) {
+    if !self.features.chat {
+      return;
+    }
     self.ask_view();
     if !self.query.is_empty() {
       self.query.clear();
@@ -2088,7 +2104,11 @@ impl Store {
     cx.notify();
   }
 
+  /// Opens a conversation. Nothing happens while Chat is off.
   pub fn open(&mut self, id: GroupId, window: &mut Window, cx: &mut Context<Self>) {
+    if !self.features.chat {
+      return;
+    }
     let Some(group) = self.groups.get(&id).map(|c| c.g.clone()) else {
       return;
     };
@@ -2221,11 +2241,12 @@ impl Store {
     self.view_asks = self.view_asks.wrapping_add(1);
   }
 
-  /// Returns to the view before this one. With nothing recorded, a conversation or a shortcut goes home.
+  /// Returns to the view before this one. With nothing recorded, a conversation or a shortcut goes home; without Chat
+  /// there is no Home to go to.
   pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
     let target = match self.next_step(true) {
       Some(view) => view,
-      None if self.view != View::Home => View::Home,
+      None if self.features.chat && self.view != View::Home => View::Home,
       None => return,
     };
     self.forward.push(self.view.clone());
@@ -2252,11 +2273,10 @@ impl Store {
     while let Some(view) = stack.pop() {
       let shown = match &view {
         View::Conversation(id) => self.groups.get(id).is_some_and(|conv| listed(&conv.g)),
-        View::Home | View::Shortcut(_) => true,
-        // A feature that is off is never landed on.
-        View::Calendar | View::Meet | View::Mail => shows(&view, self.features),
+        View::Home | View::Shortcut(_) | View::Calendar | View::Meet | View::Mail => true,
       };
-      if shown && view != self.view {
+      // A feature that is off is never landed on.
+      if shown && shows(&view, self.features) && view != self.view {
         return Some(view);
       }
     }
@@ -2295,7 +2315,14 @@ impl Store {
     cx.notify();
   }
 
+  /// Shows Home, or without Chat the first view that is on (`landing`).
   pub fn go_home(&mut self, cx: &mut Context<Self>) {
+    match landing(self.features) {
+      View::Mail => return self.open_mail(cx),
+      View::Calendar => return self.open_calendar(cx),
+      View::Meet => return self.open_meet(cx),
+      View::Home | View::Shortcut(_) | View::Conversation(_) => {},
+    }
     self.ask_view();
     if self.view != View::Home {
       self.core.send(Command::Close);
@@ -2309,6 +2336,9 @@ impl Store {
 
   /// Shows Mentions or Starred, loading its newest messages again.
   pub fn open_shortcut(&mut self, shortcut: Shortcut, cx: &mut Context<Self>) {
+    if !self.features.chat {
+      return;
+    }
     self.ask_view();
     if matches!(self.view, View::Conversation(_)) {
       self.core.send(Command::Close);
@@ -2365,7 +2395,8 @@ impl Store {
     self.drop_shortcut(cx);
     // As after the last read of it failed, too: opening Mail tries again.
     let inbox = self.mail.lists.get(&Mailbox::Inbox);
-    if inbox.is_none_or(|inbox| !inbox.loaded && !inbox.loading) {
+    // Not before the first connection, when the app starts on Mail: `start_mail` asks as it comes up.
+    if self.connection != Connection::Connecting && inbox.is_none_or(|inbox| !inbox.loaded && !inbox.loading) {
       self.request_mail(Mailbox::Inbox, false);
     }
     cx.notify();
@@ -2765,7 +2796,23 @@ pub const fn shows(view: &View, features: Features) -> bool {
     View::Calendar => features.calendar,
     View::Meet => features.meet,
     View::Mail => features.mail,
-    View::Home | View::Shortcut(_) | View::Conversation(_) => true,
+    View::Home | View::Shortcut(_) | View::Conversation(_) => features.chat,
+  }
+}
+
+/// The view the window starts on and goes back to: Home, or without Chat the first of Mail, Calendar, and Meet that is
+/// on. With everything off it is Home, which is empty then.
+const fn landing(features: Features) -> View {
+  if features.chat {
+    View::Home
+  } else if features.mail {
+    View::Mail
+  } else if features.calendar {
+    View::Calendar
+  } else if features.meet {
+    View::Meet
+  } else {
+    View::Home
   }
 }
 
@@ -2774,7 +2821,7 @@ mod tests {
   use std::sync::Arc;
 
   use super::{
-    Calling, Conv, DAY_MICROS, Kind, ListRow, Listing, Pane, Search, Section, View, conv, is_older, list_key,
+    Calling, Conv, DAY_MICROS, Kind, ListRow, Listing, Pane, Search, Section, View, conv, is_older, landing, list_key,
     section_order, shows, shows_mention, shows_unread, sidebar_rows,
   };
   use crate::settings::{Features, Layout, ListWindow, Sort};
@@ -2784,6 +2831,7 @@ mod tests {
   fn a_feature_that_is_off_has_no_view_on_screen() {
     let all = Features::default();
     let none = Features {
+      chat: true,
       calendar: false,
       meet: false,
       mail: false,
@@ -2795,8 +2843,22 @@ mod tests {
     assert!(shows(&View::Home, none));
     assert!(shows(&View::Shortcut(gchat_core::Shortcut::Mentions), none));
     assert!(shows(&View::Conversation(GroupId::Dm("jpark".into())), none));
-    let meet_only = Features { calendar: false, meet: true, mail: false };
+    let meet_only = Features { meet: true, ..none };
     assert!(shows(&View::Meet, meet_only) && !shows(&View::Calendar, meet_only));
+    let no_chat = Features { chat: false, ..all };
+    assert!(!shows(&View::Home, no_chat) && shows(&View::Mail, no_chat));
+    assert!(!shows(&View::Shortcut(gchat_core::Shortcut::Mentions), no_chat));
+    assert!(!shows(&View::Conversation(GroupId::Dm("jpark".into())), no_chat));
+  }
+
+  #[test]
+  fn without_chat_the_window_lands_on_the_first_view_that_is_on() {
+    let on = |chat, mail, calendar, meet| landing(Features { chat, calendar, meet, mail });
+    assert!(on(true, true, true, true) == View::Home);
+    assert!(on(false, true, true, true) == View::Mail);
+    assert!(on(false, false, true, true) == View::Calendar);
+    assert!(on(false, false, false, true) == View::Meet);
+    assert!(on(false, false, false, false) == View::Home);
   }
 
   fn group(kind: GroupKind, placement: Placement) -> Group {

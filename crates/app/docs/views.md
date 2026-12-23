@@ -38,7 +38,7 @@
 
 ## Features (Settings, Features)
 
-- Calendar, Meet, Mail: each on or off as a whole (`Settings::calendar`, `meet`, `mail`; `Settings::features` gives `settings::Features`). On always shows its button.
+- Chat, Calendar, Meet, Mail: each on or off as a whole (`Settings::chat`, `calendar`, `meet`, `mail`; `Settings::features` gives `settings::Features`). On always shows its button.
 
 What "off" removes:
 
@@ -53,4 +53,5 @@ What "off" removes:
 | Core traffic | views load only while on screen |
 | Settings rows | other rows and the MCP group disabled with "<Feature> is off in Settings, Features." (`settings_view::feature_off`) |
 
+- Chat is off by default and has no switch in Settings: only `"chat": true` in `settings.json` turns it on. Off, Home is the first of Mail, Calendar, and Meet that is on (`store::landing`), the layout is always the sidebar (`Settings::shown_layout`), and no conversation is listed or counted (`Store::rebuild`). The core stays connected to Chat: the session and `Connection` run on it.
 - Meet on with Calendar off still reads events with a Meet link for the Meet view; its "Schedule in Google Calendar" entry is gone then.

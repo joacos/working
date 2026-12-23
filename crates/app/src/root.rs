@@ -114,12 +114,13 @@ const PANEL_MARGIN: f32 = 8.0;
 /// How wide the column(s) of the layout are together.
 fn columns_width(cx: &App) -> f32 {
   let settings = cx.global::<settings::Settings>();
-  let rail = if settings.layout == Layout::Rail {
+  let layout = settings.shown_layout();
+  let rail = if layout == Layout::Rail {
     RAIL_WIDTH
   } else {
     0.
   };
-  settings.column_width(settings.layout) + rail
+  settings.column_width(layout) + rail
 }
 
 /// How wide the content panel is: the window less the column(s) beside it, while they are open, and its margins.
@@ -146,16 +147,21 @@ pub fn menus(cx: &App) -> Vec<Menu> {
     checked: false,
     disabled: false,
   };
+  let features = cx.global::<settings::Settings>().features();
   let mut app = vec![
     MenuItem::action("About Working", OpenAbout),
     MenuItem::action("What's New", OpenWhatsNew),
     MenuItem::separator(),
     MenuItem::action("Settings...", OpenSettings),
     MenuItem::action("Color Theme…", OpenThemePicker),
-    MenuItem::action("Layout…", OpenLayoutPicker),
-    MenuItem::action("Message Style…", OpenMessageStylePicker),
-    MenuItem::separator(),
   ];
+  if features.chat {
+    app.extend([
+      MenuItem::action("Layout…", OpenLayoutPicker),
+      MenuItem::action("Message Style…", OpenMessageStylePicker),
+    ]);
+  }
+  app.push(MenuItem::separator());
   #[cfg(target_os = "macos")]
   app.extend([
     MenuItem::action("Hide Working", Hide),
@@ -164,14 +170,15 @@ pub fn menus(cx: &App) -> Vec<Menu> {
     MenuItem::separator(),
   ]);
   app.push(MenuItem::action("Quit Working", Quit));
-  let features = cx.global::<settings::Settings>().features();
   let mut go = vec![
     MenuItem::action("Back", GoBack),
     MenuItem::action("Forward", GoForward),
     MenuItem::separator(),
-    place("Home", Place::Home, Box::new(GoHome)),
   ];
   // A feature that is off has no entry.
+  if features.chat {
+    go.push(place("Home", Place::Home, Box::new(GoHome)));
+  }
   if features.calendar {
     go.push(place("Calendar", Place::Calendar, Box::new(OpenCalendar)));
   }
@@ -181,14 +188,16 @@ pub fn menus(cx: &App) -> Vec<Menu> {
   if features.mail {
     go.push(place("Mail", Place::Mail, Box::new(OpenMail)));
   }
-  go.extend([
-    MenuItem::action("New Chat…", OpenNewChat),
-    MenuItem::action("Quick Switcher…", OpenSwitcher),
-    MenuItem::separator(),
-    MenuItem::action("Next Conversation", NextConversation),
-    MenuItem::action("Previous Conversation", PreviousConversation),
-    MenuItem::action("Next Unread", NextUnread),
-  ]);
+  if features.chat {
+    go.extend([
+      MenuItem::action("New Chat…", OpenNewChat),
+      MenuItem::action("Quick Switcher…", OpenSwitcher),
+      MenuItem::separator(),
+      MenuItem::action("Next Conversation", NextConversation),
+      MenuItem::action("Previous Conversation", PreviousConversation),
+      MenuItem::action("Next Unread", NextUnread),
+    ]);
+  }
   #[cfg_attr(
     not(target_os = "macos"),
     expect(unused_mut, reason = "only macOS adds the Window menu")
@@ -389,7 +398,7 @@ impl RootView {
     let sidebar = cx.new(|cx| Sidebar::new(store.clone(), cx));
     let conv_list = cx.new(|cx| ConvList::new(store.clone(), cx));
     let rail = cx.new(|cx| Rail::new(store.clone(), cx));
-    let layout = cx.global::<settings::Settings>().layout;
+    let layout = cx.global::<settings::Settings>().shown_layout();
     store.update(cx, super::store::Store::sync_settings);
     let home = cx.new(|cx| HomeView::new(store.clone(), cx));
     let shortcuts = cx.new(|_| ShortcutView::new(store.clone()));
@@ -449,7 +458,7 @@ impl RootView {
       // The layout rearranges the window; the store takes it and fits its pane to it (`Store::sync_settings`). The sort
       // orders and the auto-hide switch follow the settings too.
       cx.observe_global::<settings::Settings>(|this, cx| {
-        let layout = cx.global::<settings::Settings>().layout;
+        let layout = cx.global::<settings::Settings>().shown_layout();
         if layout != this.layout {
           this.layout = layout;
           this.close_overlay_state();
@@ -591,7 +600,7 @@ impl RootView {
   }
 
   fn open_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-    if self.switcher.is_some() {
+    if self.switcher.is_some() || !Self::chat_on(cx) {
       return;
     }
     let store = self.store.clone();
@@ -634,7 +643,8 @@ impl RootView {
 
   /// Opens the picker of a setting's choices: the layout, or the message style. One at a time.
   fn open_choice_picker<T: Choice>(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-    if self.choice_picker.is_some() {
+    // The layouts and message styles are Chat's.
+    if self.choice_picker.is_some() || !Self::chat_on(cx) {
       return;
     }
     let picker = cx.new(|cx| ChoicePicker::<T>::new(window, cx));
@@ -781,7 +791,7 @@ impl RootView {
       field.update(cx, |state, cx| state.focus(window, cx));
     } else if let Some(conv) = self.store.read(cx).conv.clone() {
       conv.update(cx, |conv, cx| conv.open_find(window, cx));
-    } else {
+    } else if Self::chat_on(cx) {
       self.search.update(cx, |state, cx| state.focus(window, cx));
     }
   }
@@ -822,6 +832,9 @@ impl RootView {
     window: &mut Window,
     cx: &mut Context<Self>,
   ) {
+    if !Self::chat_on(cx) {
+      return;
+    }
     if self.new_chat.is_some() {
       self.close_new_chat(window, cx);
     }
@@ -949,6 +962,10 @@ impl RootView {
   fn focus_mail(&self, window: &mut Window, cx: &mut Context<Self>) {
     let focus = self.mail.read(cx).focus_handle();
     window.focus(&focus, cx);
+  }
+
+  fn chat_on(cx: &App) -> bool {
+    cx.global::<settings::Settings>().chat
   }
 
   fn sidebar_mode(cx: &App) -> SidebarMode {
@@ -1143,7 +1160,8 @@ impl RootView {
     self.new_chat = None;
     self.close_overlay_state();
     self.store.update(cx, super::store::Store::go_home);
-    window.focus(&self.focus, cx);
+    // Without Chat this is Mail, Calendar, or Meet, which take the keyboard themselves.
+    self.refocus(window, cx);
   }
 
   fn on_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1205,8 +1223,9 @@ impl RootView {
             || conv.close_thread(window, cx)
         })
       });
-      // Messages and Rail keep their list beside the conversation: there is no Home to go back to.
-      if !closed && !self.layout.keeps_list() {
+      // Messages and Rail keep their list beside the conversation, and without Chat there is no Home: nowhere to go
+      // back to.
+      if !closed && !self.layout.keeps_list() && Self::chat_on(cx) {
         self.go_home(window, cx);
       }
     }
@@ -1475,6 +1494,10 @@ impl RootView {
   /// labels key of the "Mail" context); in every other view it is chat search, with its scope chip. Each keeps its
   /// text while the other shows.
   fn search_bar(&self, on_mail: bool, cx: &mut Context<Self>) -> Div {
+    // Calendar and Meet have no search of their own.
+    if !on_mail && !Self::chat_on(cx) {
+      return div();
+    }
     let field = h_flex()
       .w_full()
       .max_w(px(480.))

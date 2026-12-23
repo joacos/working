@@ -379,10 +379,11 @@ impl From<Shortcut> for Place {
   }
 }
 
-/// Which of Calendar, Meet, and Mail are on (`Settings::features`). A feature that is off is gone everywhere: no
+/// Which of Chat, Calendar, Meet, and Mail are on (`Settings::features`). A feature that is off is gone everywhere: no
 /// button, key, menu entry, view, notification, MCP tools, or core traffic of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Features {
+  pub chat: bool,
   pub calendar: bool,
   pub meet: bool,
   pub mail: bool,
@@ -390,7 +391,12 @@ pub struct Features {
 
 impl Default for Features {
   fn default() -> Self {
-    Self { calendar: true, meet: true, mail: true }
+    Self {
+      chat: false,
+      calendar: true,
+      meet: true,
+      mail: true,
+    }
   }
 }
 
@@ -401,7 +407,9 @@ impl Features {
       Place::Calendar => self.calendar,
       Place::Meet => self.meet,
       Place::Mail => self.mail,
-      Place::Home | Place::Mentions | Place::Starred | Place::Conversation(_) => true,
+      Place::Mentions | Place::Starred | Place::Conversation(_) => self.chat,
+      // Without Chat, Home is the first view that is on (`Store::go_home`).
+      Place::Home => true,
     }
   }
 }
@@ -474,6 +482,10 @@ pub struct Settings {
   pub show_mentions: bool,
   /// The Starred button of every layout. Off removes only the button: the view still opens from anywhere else.
   pub show_starred: bool,
+  /// Google Chat, a feature (`Features`), off unless switched on. Off removes its views, lists, buttons, keys, and menu
+  /// entries, its notifications and its count in the Dock number, and its MCP tools. The session still runs on Chat's
+  /// connection, so the core stays connected to it.
+  pub chat: bool,
   /// Google Calendar, a feature (`Features`). Off removes it everywhere: its view and buttons, its key and Go menu
   /// entry, its event reminders, and its MCP tools.
   pub calendar: bool,
@@ -590,6 +602,7 @@ impl Default for Settings {
       sidebar_side: SidebarSide::default(),
       show_mentions: true,
       show_starred: true,
+      chat: false,
       calendar: true,
       meet: true,
       mail: true,
@@ -765,9 +778,19 @@ impl Settings {
     self.mcp_chat || self.mcp_mail || self.mcp_calendar || self.mcp_meet
   }
 
-  /// Which of Calendar, Meet, and Mail are on.
+  /// The layout on screen: the chosen one, or without Chat the sidebar, as the others are lists of conversations.
+  pub const fn shown_layout(&self) -> Layout {
+    if self.chat {
+      self.layout
+    } else {
+      Layout::GoogleChat
+    }
+  }
+
+  /// Which of Chat, Calendar, Meet, and Mail are on.
   pub const fn features(&self) -> Features {
     Features {
+      chat: self.chat,
       calendar: self.calendar,
       meet: self.meet,
       mail: self.mail,
@@ -777,12 +800,13 @@ impl Settings {
   /// Which tool groups and write tools the MCP server runs: a group whose feature is off does not, whatever its
   /// switch says, and a write flag holds only while its group runs.
   pub const fn mcp_servers(&self) -> McpServers {
+    let chat = self.chat && self.mcp_chat;
     let mail = self.mail && self.mcp_mail;
     let calendar = self.calendar && self.mcp_calendar;
     let meet = self.meet && self.mcp_meet;
     McpServers {
-      chat: self.mcp_chat,
-      allow_send: self.mcp_chat && self.mcp_send,
+      chat,
+      allow_send: chat && self.mcp_send,
       mail,
       mail_write: mail && self.mcp_mail_write,
       calendar,
@@ -1110,6 +1134,7 @@ mod tests {
     assert_eq!(
       loaded.features(),
       Features {
+        chat: false,
         calendar: false,
         meet: false,
         mail: false
@@ -1119,7 +1144,12 @@ mod tests {
 
   #[test]
   fn a_feature_that_is_off_opens_nowhere() {
-    let features = Features { calendar: false, meet: true, mail: false };
+    let features = Features {
+      chat: true,
+      calendar: false,
+      meet: true,
+      mail: false,
+    };
     assert!(features.opens(&Place::Home));
     assert!(features.opens(&Place::Mentions));
     assert!(!features.opens(&Place::Calendar));
@@ -1127,6 +1157,22 @@ mod tests {
     assert!(!features.opens(&Place::Mail));
     assert!(features.opens(&Place::Conversation(gchat_core::GroupId::Dm("jpark".into()))));
     assert!(Features::default().opens(&Place::Mail));
+    let no_chat = Features { chat: false, ..features };
+    assert!(no_chat.opens(&Place::Home));
+    assert!(!no_chat.opens(&Place::Mentions) && !no_chat.opens(&Place::Starred));
+    assert!(!no_chat.opens(&Place::Conversation(gchat_core::GroupId::Dm("jpark".into()))));
+  }
+
+  #[test]
+  fn without_chat_the_layout_is_the_sidebar() {
+    let mut settings = Settings {
+      layout: super::Layout::Rail,
+      ..Settings::default()
+    };
+    assert!(!settings.chat);
+    assert_eq!(settings.shown_layout(), super::Layout::GoogleChat);
+    settings.chat = true;
+    assert_eq!(settings.shown_layout(), super::Layout::Rail);
   }
 
   #[test]
@@ -1271,6 +1317,7 @@ mod mcp_tests {
   #[test]
   fn a_feature_that_is_off_serves_no_mcp_tools() {
     let all = Settings {
+      chat: true,
       mcp_chat: true,
       mcp_send: true,
       mcp_mail: true,
@@ -1293,6 +1340,8 @@ mod mcp_tests {
     assert!(!served.calendar && !served.calendar_write);
     assert!(!served.meet);
     assert!(served.chat && served.allow_send && served.any());
+    let no_chat = Settings { chat: false, ..all.clone() }.mcp_servers();
+    assert!(!no_chat.chat && !no_chat.allow_send && no_chat.mail);
     let only_mail = Settings {
       mail: false,
       mcp_chat: false,

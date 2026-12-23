@@ -364,28 +364,32 @@ impl Render for Sidebar {
     let store = self.store.read(cx);
     self.follow_open(store);
     let count = store.sidebar.len();
+    let chat = cx.global::<Settings>().chat;
     v_flex()
       .w(px(cx.global::<Settings>().column_width(Layout::GoogleChat)))
       .h_full()
       .flex_shrink_0()
-      .child(
-        div().px_2().pt_2().child(
-          item_frame(false)
-            .id("new-chat")
-            .h(px(ROW_HEIGHT))
-            .tooltip(new_chat_tip)
-            .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenNewChat), cx))
-            .child(icon(Icon::Plus, 16., TEXT))
-            .child(label("New chat", false).flex_1())
-            .child(
-              div()
-                .flex_shrink_0()
-                .text_size(FONT_XS)
-                .text_color(rgb(MUTED))
-                .child(keys::text("secondary-n")),
-            ),
-        ),
-      )
+      .when(!chat, gpui_kit::Styled::pt_2)
+      .when(chat, |column| {
+        column.child(
+          div().px_2().pt_2().child(
+            item_frame(false)
+              .id("new-chat")
+              .h(px(ROW_HEIGHT))
+              .tooltip(new_chat_tip)
+              .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenNewChat), cx))
+              .child(icon(Icon::Plus, 16., TEXT))
+              .child(label("New chat", false).flex_1())
+              .child(
+                div()
+                  .flex_shrink_0()
+                  .text_size(FONT_XS)
+                  .text_color(rgb(MUTED))
+                  .child(keys::text("secondary-n")),
+              ),
+          ),
+        )
+      })
       .child(
         uniform_list(
           "sidebar",
