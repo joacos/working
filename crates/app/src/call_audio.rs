@@ -50,12 +50,12 @@ use crate::settings::CallAudio;
 /// The unit's bus for the microphone; the speaker's is 0.
 const MICROPHONE: u32 = 1;
 const SPEAKER: u32 = 0;
-/// The speaker starts once this much sound waits (40 ms), so a late frame does not make a gap.
-const PRIMED: usize = FRAME * 2;
+/// The speaker starts once this much sound waits (60 ms), so a late frame does not make a gap.
+const PRIMED: usize = FRAME * 3;
 /// More than this waiting (200 ms) is lag: the oldest goes.
 const LATE: usize = FRAME * 10;
-/// What is kept after dropping lag (60 ms).
-const KEPT: usize = FRAME * 3;
+/// What is kept after dropping lag (80 ms).
+const KEPT: usize = FRAME * 4;
 
 /// The audio devices of this Mac, by the names the system gives them.
 #[derive(Default, Clone, PartialEq, Eq)]
@@ -230,6 +230,11 @@ struct Capture {
 struct Playback {
   waiting: VecDeque<f32>,
   primed: bool,
+  /// For the log: the most samples asked for at once, how often the sound ran out (the end of each thing said
+  /// included), and how many samples were dropped as lag.
+  most: usize,
+  ran_out: u32,
+  dropped: usize,
 }
 
 /// What the unit's callbacks work with. They run on the unit's own thread.
@@ -314,9 +319,11 @@ unsafe extern "C-unwind" fn playback(
   if playback.waiting.len() > LATE {
     let dropped = playback.waiting.len() - KEPT;
     playback.waiting.drain(..dropped);
+    playback.dropped += dropped;
   }
   if !playback.primed {
-    playback.primed = playback.waiting.len() >= PRIMED;
+    // A device that asks for much at a time needs a frame beyond that, or it would run out at every turn.
+    playback.primed = playback.waiting.len() >= PRIMED.max(wanted + FRAME);
   }
   let got = if playback.primed {
     wanted.min(playback.waiting.len())
@@ -329,7 +336,9 @@ unsafe extern "C-unwind" fn playback(
   if let Some(rest) = out.get_mut(got..) {
     rest.fill(0.);
   }
+  playback.most = playback.most.max(wanted);
   if got < wanted {
+    playback.ran_out += u32::from(playback.primed);
     playback.primed = false;
   }
   if got == 0 {
@@ -533,6 +542,14 @@ impl Drop for Audio {
       AudioOutputUnitStop(unit);
       AudioUnitUninitialize(unit);
       AudioComponentInstanceDispose(unit);
+    }
+    if let Ok(playback) = self.state.playback.lock() {
+      tracing::debug!(
+        "the speaker asked for at most {} samples at once, ran out {} times, and dropped {} samples",
+        playback.most,
+        playback.ran_out,
+        playback.dropped
+      );
     }
   }
 }

@@ -67,7 +67,7 @@ A Meet call is `gchat_meet::Call` in its own window (`call.rs`), with no web pag
 ## Audio (`call_audio.rs`)
 
 - One Apple voice processing unit (`kAudioUnitSubType_VoiceProcessingIO`) for microphone and speaker, which lets it take the call's own sound out of the microphone.
-- Playback queue starts at 40 ms and drops lag past 200 ms. Frame format: see `crates/meet/AGENTS.md`.
+- Playback queue starts at 60 ms (more for a device that asks for much at a time) and drops lag past 200 ms. Frame format: see `crates/meet/AGENTS.md`.
 - Follows `Settings::call_audio` (`settings::CallAudio`: microphone and speaker by name, voice processing, automatic volume), changed in the Audio panel (`call::Control::Audio`, in the chat panel's place). A change reopens the unit (`CallView::start_audio`).
 - The unit cannot switch echo cancellation and noise suppression apart: one switch for both.
 - Standard / Voice Isolation / Wide Spectrum is macOS's own per-app choice in its menu bar; the panel's Microphone mode row opens it (`call_audio::show_mic_modes`).

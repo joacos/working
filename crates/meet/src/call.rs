@@ -100,6 +100,7 @@ pub(crate) enum Order {
 struct Heard {
   ssrc: u32,
   sequence: u16,
+  timestamp: u32,
   kind: u8,
   payload: bytes::Bytes,
 }
@@ -319,6 +320,7 @@ async fn hear(shared: Arc<Shared>, track: Arc<dyn TrackRemote>) {
     let _ = shared.heard.send(Heard {
       ssrc: packet.header.ssrc,
       sequence: packet.header.sequence_number,
+      timestamp: packet.header.timestamp,
       kind: packet.header.payload_type,
       payload: packet.payload,
     });
@@ -761,11 +763,12 @@ async fn speak(link: Arc<Link>, microphone: flume::Receiver<Frame>, muted: Arc<A
 async fn play(mut heard: mpsc::UnboundedReceiver<Heard>, speaker: flume::Sender<Frame>) {
   let mut player = Player::default();
   let mut ticker = tokio::time::interval(Duration::from_millis(20));
+  let (mut turns, mut told) = (0_u32, player.counts);
   loop {
     tokio::select! {
       packet = heard.recv() => {
         let Some(packet) = packet else { break };
-        if let Err(error) = player.push(packet.ssrc, packet.sequence, packet.kind, &packet.payload) {
+        if let Err(error) = player.push(packet.ssrc, packet.sequence, packet.timestamp, packet.kind, &packet.payload) {
           tracing::debug!("meet: a voice packet was not taken: {error}");
         }
       },
@@ -773,6 +776,11 @@ async fn play(mut heard: mpsc::UnboundedReceiver<Heard>, speaker: flume::Sender<
         if let Some(frame) = player.turn() {
           // Whoever plays the call misses frames rather than falling behind.
           let _ = speaker.try_send(frame);
+        }
+        turns = turns.wrapping_add(1);
+        if turns.is_multiple_of(500) && player.counts != told {
+          told = player.counts;
+          tracing::debug!("meet: voices so far: {told:?}");
         }
       },
     }
