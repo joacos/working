@@ -29,12 +29,21 @@
 |---|---|
 | `meet.rs` | toolbar, tabs, keys |
 | `meet_body.rs` | Meetings and Calls tabs, the new meeting link card |
+| `meet_history.rs` | History tab: saved meetings over the calls made |
+| `call_log.rs` | what that tab shows, kept in `calls.json` in the config directory |
 | `meet_logic.rs` | what Join accepts, the week strip, which meetings a day lists |
 
 - Talks to the core only through `CreateMeeting`, `StartMeet`, `CreateChat`, `LoadEvents`; state in `Store::meet`.
 - Its day's events are a range of their own, apart from `Store::calendar`'s, so each view takes only answers for its range.
 - A call to someone without a chat makes the chat first: `OpenChat` then posts the meeting in it instead of opening it; the call is done once the meeting card shows there.
 - Button dispatches `OpenMeet` (`Cmd+3`).
+- History: a call goes on it when it is joined (`Event::Joined`) and gets its end and its people when it is left (`CallView::log_left`). One the browser takes has neither. It never leaves this machine.
+- A meeting goes to the browser only through `call_log::open_in_browser` or `move_to_browser`, never `cx.open_url`: they mark the link `#working`, which tells the extension to leave it there.
+
+## Meeting links from the browser (macOS)
+
+- macOS gives `https://meet.google.com` links only to apps Google names, so `Info.plist` declares `working://meet/<code>` and the browser extension in `extension/` turns a meeting's page into it.
+- `main.rs` takes the links (`on_open_urls`), `meet_logic::opened_link` accepts whole meeting codes only, and `ask_to_join` asks before joining. Keep the question: any web page can open such a link, and a call starts with the microphone on.
 
 ## Features (Settings, Features)
 

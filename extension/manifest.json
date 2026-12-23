@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "Open Meet in Working",
+  "version": "1.0",
+  "description": "Opens Google Meet calls in the Working app.",
+  "content_scripts": [
+    {
+      "matches": ["https://meet.google.com/*"],
+      "js": ["open.js"],
+      "run_at": "document_start"
+    }
+  ]
+}

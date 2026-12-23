@@ -43,6 +43,7 @@ mod call_audio;
 mod call_camera;
 #[cfg(target_os = "macos")]
 mod call_chat;
+mod call_log;
 #[cfg(target_os = "macos")]
 mod call_people;
 /// The call window is macOS's: its voice goes through Apple's voice processing and its engine is built only
@@ -50,7 +51,7 @@ mod call_people;
 #[cfg(not(target_os = "macos"))]
 mod call {
   pub fn open(url: &str, cx: &mut gpui_kit::App) {
-    cx.open_url(url);
+    crate::call_log::open_in_browser(url, cx);
   }
 
   /// No call window, so no notification is a call's.
@@ -93,6 +94,7 @@ mod mail_page;
 mod mail_write;
 mod meet;
 mod meet_body;
+mod meet_history;
 mod meet_logic;
 mod menu;
 mod message;
@@ -241,6 +243,31 @@ fn reopen(cx: &mut App) {
   cx.activate(true);
 }
 
+/// A meeting's link was opened with the app, from the browser or another program: the user says whether to join. It is
+/// asked every time, since any web page can open such a link and a call starts with the microphone on.
+#[cfg(target_os = "macos")]
+fn ask_to_join(url: String, cx: &mut App) {
+  reopen(cx);
+  Main::with(cx, move |open, cx| {
+    let _ = open.window.update(cx, |_, window, cx| {
+      let code = url.rsplit('/').next().unwrap_or_default();
+      let answer = window.prompt(
+        PromptLevel::Info,
+        &format!("Join {code}?"),
+        Some("A link opened this Google Meet call in Working."),
+        &["Join", "Cancel"],
+        cx,
+      );
+      cx.spawn(async move |cx| {
+        if answer.await == Ok(0) {
+          cx.update(|cx| call::open(&url, cx));
+        }
+      })
+      .detach();
+    });
+  });
+}
+
 /// Runs a menu bar command on the main window whatever has the focus, bringing the window forward (or back) first.
 /// It runs after the current update: a key pressed in the main window while nothing in it has the focus arrives in
 /// the middle of that window's own update, when the window can be neither brought forward nor handed the command.
@@ -281,11 +308,21 @@ fn main() {
   let app = application().with_assets(Assets);
   #[cfg(target_os = "macos")]
   app.on_reopen(reopen);
+  // Links can come before the app is up, when one starts it: they wait here for the main window.
+  #[cfg(target_os = "macos")]
+  let (links, opened_links) = flume::unbounded::<String>();
+  #[cfg(target_os = "macos")]
+  app.on_open_urls(move |urls| {
+    for url in urls {
+      let _ = links.send(url);
+    }
+  });
   app.run(move |cx| {
     init(cx);
     #[cfg(target_os = "linux")]
     emoji_font::register(cx);
     cx.set_global(Settings::load());
+    cx.set_global(call_log::CallLog::load());
     let whats_new = changelog::after_update(cx);
     #[cfg(target_os = "linux")]
     desktop_entry::start(cx);
@@ -372,6 +409,14 @@ fn main() {
         store: store.clone(),
       });
       cx.on_window_closed(|cx, closed| Main::on_closed(closed, cx)).detach();
+      cx.spawn(async move |cx| {
+        while let Ok(url) = opened_links.recv_async().await {
+          if let Some(url) = meet_logic::opened_link(&url) {
+            cx.update(|cx| ask_to_join(url, cx));
+          }
+        }
+      })
+      .detach();
       open_main(core, store, cx, move |open, cx| {
         Main::opened(&open, cx);
         started(&open, whats_new, cx);

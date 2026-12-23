@@ -1,6 +1,7 @@
 //! Google Meet in the content panel, modeled on meet.google.com: Meetings (join with a code, a link, or a nickname, make
-//! a new meeting, and see the meetings of a day from Google Calendar) and Calls (people to call). This file has the
-//! view, its toolbar, and its keys; `meet_body.rs` has the two tabs and the card, and what Join accepts and which
+//! a new meeting, and see the meetings of a day from Google Calendar), Calls (people to call), and History (saved
+//! meetings and calls made). This file has the view, its toolbar, and its keys; `meet_body.rs` has the first two tabs
+//! and the card, `meet_history.rs` the third, and what Join accepts and which
 //! meetings a day lists is plain code in `meet_logic.rs`.
 
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use jiff::civil::Date;
 
 use crate::calendar::{TOOLBAR_HEIGHT, idle_pill, pill};
 use crate::calendar_layout::today;
+use crate::call_log::CallLog;
 use crate::meet_logic::{Meeting, day_range, meeting_link, meetings_on, shift_week};
 use crate::menu::{self, MenuItem};
 use crate::new_chat::match_people;
@@ -49,15 +51,17 @@ pub enum MeetEvent {
 enum Tab {
   Meetings,
   Calls,
+  History,
 }
 
 impl Tab {
-  const ALL: [Self; 2] = [Self::Meetings, Self::Calls];
+  const ALL: [Self; 3] = [Self::Meetings, Self::Calls, Self::History];
 
   const fn label(self) -> &'static str {
     match self {
       Self::Meetings => "Meetings",
       Self::Calls => "Calls",
+      Self::History => "History",
     }
   }
 }
@@ -81,6 +85,9 @@ pub struct MeetView {
   pub(crate) people_scroll: UniformListScrollHandle,
   /// The person picked in the list, by user id.
   pub(crate) picked: Option<String>,
+  /// The field of the History tab that names a saved meeting, and the link of the one being named.
+  pub(crate) name: Entity<InputState>,
+  pub(crate) renaming: Option<String>,
   /// Why Join did not go on, until the field changes.
   failure: Option<String>,
   /// The link of the meeting made for later, in the card that shows it.
@@ -104,6 +111,7 @@ impl MeetView {
   pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
     let code = cx.new(|cx| InputState::new(window, cx).placeholder("Enter a code or nickname"));
     let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search contacts"));
+    let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
     let day = today();
     let picker = cx.new(|cx| {
       let mut state = DatePickerState::new(window, cx).date_format("%a, %b %-d");
@@ -125,6 +133,12 @@ impl MeetView {
         InputEvent::PressEnter { .. } => this.call_picked(cx),
         _ => {},
       }),
+      cx.subscribe_in(&name, window, |this, _, event: &InputEvent, window, cx| {
+        if matches!(event, InputEvent::PressEnter { .. }) {
+          this.finish_renaming(window, cx);
+        }
+      }),
+      cx.observe_global::<CallLog>(|_, cx| cx.notify()),
       cx.subscribe_in(&picker, window, |this, _, event: &DatePickerEvent, window, cx| {
         let DatePickerEvent::Change(DateTime::Single(Some(picked))) = event else {
           return;
@@ -173,6 +187,8 @@ impl MeetView {
       people_total: 0,
       people_scroll: UniformListScrollHandle::new(),
       picked: None,
+      name,
+      renaming: None,
       failure: None,
       card: None,
       card_focus: cx.focus_handle(),
@@ -239,7 +255,7 @@ impl MeetView {
   /// What takes the keyboard when Meet opens: the search field of the Calls tab, or else the view, for its keys.
   pub fn focus_handle(&self, cx: &App) -> FocusHandle {
     match self.tab {
-      Tab::Meetings => self.focus.clone(),
+      Tab::Meetings | Tab::History => self.focus.clone(),
       Tab::Calls => self.search.read(cx).focus_handle(cx),
     }
   }
@@ -249,7 +265,8 @@ impl MeetView {
   pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
     let typing = self.code.read(cx).focus_handle(cx).is_focused(window)
       || self.search.read(cx).focus_handle(cx).is_focused(window);
-    if self.card.take().is_none() && !typing {
+    let renaming = self.renaming.take().is_some();
+    if self.card.take().is_none() && !typing && !renaming {
       return false;
     }
     window.focus(&self.focus, cx);
@@ -293,12 +310,13 @@ impl MeetView {
     }
     self.tab = tab;
     self.failure = None;
+    self.renaming = None;
     match tab {
       Tab::Calls => {
         self.refresh_people(cx);
         self.search.update(cx, |state, cx| state.focus(window, cx));
       },
-      Tab::Meetings => window.focus(&self.focus, cx),
+      Tab::Meetings | Tab::History => window.focus(&self.focus, cx),
     }
     cx.notify();
   }
@@ -308,6 +326,7 @@ impl MeetView {
     let field = match self.tab {
       Tab::Meetings => &self.code,
       Tab::Calls => &self.search,
+      Tab::History => return,
     };
     field.update(cx, |state, cx| state.focus(window, cx));
   }
@@ -453,7 +472,7 @@ impl MeetView {
 
   // Chrome.
 
-  /// The two tabs, as a row of choices of which one is selected.
+  /// The tabs, as a row of choices of which one is selected.
   fn tabs(&self, cx: &Context<Self>) -> Div {
     let mut tabs = h_flex().flex_shrink_0().p(px(3.)).gap_1().rounded(RADIUS_MD).bg(control_fill());
     for tab in Tab::ALL {
@@ -606,6 +625,7 @@ impl Render for MeetView {
     let body = match self.tab {
       Tab::Meetings => self.meetings_body(cx),
       Tab::Calls => self.calls_body(cx),
+      Tab::History => self.history_body(cx),
     };
     let card = self.card.clone().map(|url| self.link_card(&url, cx));
     v_flex()

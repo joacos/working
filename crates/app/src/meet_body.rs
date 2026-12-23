@@ -14,6 +14,7 @@ use crate::calendar::round_button;
 use crate::calendar_layout::today;
 use crate::conv_list::hint;
 use crate::meet::{MeetView, new_button, solid_button};
+use crate::meet_history::star;
 use crate::meet_logic::{empty_title, week_of};
 use crate::theme::{
   ACCENT, ACCENT_BG, BG, BORDER, FIELD, FONT_LG, FONT_MD, FONT_SM, FONT_TITLE, FONT_XL, FONT_XS, MUTED, POPOVER,
@@ -42,7 +43,7 @@ impl MeetView {
     let below = if self.meetings.is_empty() {
       loaded.then(|| self.empty_state(cx).into_any_element())
     } else {
-      Some(self.meeting_list().into_any_element())
+      Some(self.meeting_list(cx).into_any_element())
     };
     div().size_full().flex().justify_center().child(
       v_flex()
@@ -123,7 +124,7 @@ impl MeetView {
   }
 
   /// The day's meetings, a row each: the time over the title. A click joins.
-  fn meeting_list(&self) -> Stateful<Div> {
+  fn meeting_list(&self, cx: &App) -> Stateful<Div> {
     let mut list = v_flex()
       .id("meet-list")
       .flex_1()
@@ -173,7 +174,8 @@ impl MeetView {
                   .text_color(rgb(TEXT))
                   .child(meeting.title.clone()),
               ),
-          ),
+          )
+          .child(star(("meeting-star", ix), &meeting.url, &meeting.title, cx)),
       );
     }
     list

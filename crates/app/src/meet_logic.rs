@@ -69,6 +69,16 @@ pub fn meeting_link(text: &str) -> Option<String> {
   meeting_path(&named).map(|path| format!("https://{HOST}/{path}"))
 }
 
+/// The Meet link of the meeting that a link opened with the app names: `working://meet/abc-defg-hij`, or the Meet link
+/// itself. Only a whole meeting code will do: other programs and web pages send these.
+#[cfg(target_os = "macos")]
+pub fn opened_link(url: &str) -> Option<String> {
+  let named = strip_prefix_nocase(url, "working://meet/").or_else(|| after_host(url))?;
+  let code = named.split(['?', '#']).next()?.trim_end_matches('/').to_ascii_lowercase();
+  let is_code = code.split('-').map(str::len).eq([3, 4, 3]) && code.chars().all(|c| c == '-' || c.is_ascii_lowercase());
+  is_code.then(|| format!("https://{HOST}/{code}"))
+}
+
 /// One meeting of a day, as its row shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Meeting {
@@ -218,6 +228,26 @@ mod tests {
     assert_eq!(meeting_link("HTTPS://Meet.Google.com/ABC-defg-hij"), code);
     assert_eq!(meeting_link("https://meet.google.com/abc-defg-hij?authuser=1&hs=179"), code);
     assert_eq!(meeting_link("https://meet.google.com/abc-defg-hij/#participants"), code);
+  }
+
+  #[cfg(target_os = "macos")]
+  #[test]
+  fn the_app_opens_only_whole_meeting_codes() {
+    let code = Some(link("abc-defg-hij"));
+    assert_eq!(opened_link("working://meet/abc-defg-hij"), code);
+    assert_eq!(opened_link("Working://meet/ABC-defg-hij/?authuser=1"), code);
+    assert_eq!(opened_link("https://meet.google.com/abc-defg-hij?pli=1"), code);
+    for refused in [
+      "working://meet/",
+      "working://meet/standup",
+      "working://meet/lookup/xyz789",
+      "working://meet/abc-defg-hij/more",
+      "working://chat/abc-defg-hij",
+      "https://example.com/abc-defg-hij",
+      "https://meet.google.com.example.com/abc-defg-hij",
+    ] {
+      assert_eq!(opened_link(refused), None, "{refused}");
+    }
   }
 
   #[test]

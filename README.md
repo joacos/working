@@ -65,6 +65,8 @@ Pick the layout that fits how you work, switch any time in Settings, and keep Ca
 - **Gmail in the same window.** `Cmd+4` opens [Mail](#mail).
 - **Calendar and Meet in the same window.** `Cmd+2` opens Google Calendar, `Cmd+3` opens Google Meet. The event editor makes new events and changes existing ones.
 - **Calls in their own window.** On macOS: voices through the system's own voice processing, cameras, screen sharing both ways, and the call's chat. On Linux and Windows, meetings open in your browser.
+- **Call history and saved meetings.** Meet's History tab lists the calls you joined, and a star keeps the ones you come back to at the top.
+- **Meet links from the browser.** On macOS, a small [browser extension](extension/README.md) opens meetings in Working.
 - **Media viewer.** Images, video, audio, PDF, and text files open inside the app, files kept in Google Drive included.
 - **Notifications and presence.** System notifications for messages, new mail, and event reminders, an unread badge, do-not-disturb schedules, and a custom status.
 - **Rewrite a draft.** `Cmd+Shift+R` rewrites your message through the Claude Code, Codex, or Pi CLI you already have.

@@ -26,6 +26,7 @@ use gpui_kit::*;
 use crate::call_audio::{self, Audio, Devices, Route};
 use crate::call_camera::{self, Camera, Cameras};
 use crate::call_chat::{Chat, ChatMessage};
+use crate::call_log;
 use crate::call_people::{self, Guest, Person, Roster};
 use crate::chrome;
 use crate::images::Images;
@@ -248,6 +249,10 @@ struct CallView {
   roster: Roster,
   /// Who is in the call and what they are doing, from `roster`.
   people: Vec<Person>,
+  /// Everyone else who has been in the call, for the history.
+  met: Vec<SharedString>,
+  /// The call is on the history, under this start, and not over yet.
+  logged: Option<gchat_core::Micros>,
   /// The microphone hears the user speak.
   speaking: bool,
   /// The pictures of the call, each under the device that sends it and as last decoded: the screens people
@@ -426,6 +431,8 @@ impl CallView {
       hint: None,
       roster: Roster::default(),
       people: Vec::new(),
+      met: Vec::new(),
+      logged: None,
       speaking: false,
       pictures: Vec::new(),
       stage: (0, 0),
@@ -593,6 +600,10 @@ impl CallView {
       Event::Joined(device) => {
         self.roster.joined(device);
         self.state.phase = Phase::Call;
+        let store = cx.global::<crate::Main>().store.read(cx);
+        let events = store.meet.events.iter().chain(store.calendar.events.iter());
+        let title = call_log::title_of(events, &self.url);
+        self.logged = Some(call_log::joined(&self.url, title, cx));
         if cx.global::<Settings>().call_camera == CallCamera::StartOn {
           self.set_camera(true, cx);
         }
@@ -641,8 +652,9 @@ impl CallView {
           && let Some(error) = error
         {
           tracing::warn!("the meeting could not be joined in the app: {error}");
-          cx.open_url(&self.url);
+          call_log::open_in_browser(&self.url, cx);
         }
+        self.log_left(cx);
         window.remove_window();
         return;
       },
@@ -662,8 +674,20 @@ impl CallView {
     ];
     let mine: Vec<Mark> = mine.into_iter().filter_map(|(mark, on)| on.then_some(mark)).collect();
     self.people = self.roster.people(&mine);
+    for person in self.people.iter().filter(|person| !person.me && !person.name.is_empty()) {
+      if !self.met.contains(&person.name) {
+        self.met.push(person.name.clone());
+      }
+    }
     self.publish(cx);
     cx.notify();
+  }
+
+  /// Writes on the history that the call is over, once.
+  fn log_left(&mut self, cx: &mut App) {
+    if let Some(start) = self.logged.take() {
+      call_log::left(start, self.met.iter().map(ToString::to_string).collect(), cx);
+    }
   }
 
   /// Says what the call looks like now to whoever reads the live call (the MCP tools).
@@ -1677,7 +1701,12 @@ impl CallView {
 
   /// Moves the meeting to the default browser: opens it there and closes this window.
   fn open_in_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-    cx.open_url(&self.url);
+    // Before it is joined, the call is not on the history yet.
+    if self.logged.is_some() {
+      call_log::move_to_browser(&self.url, cx);
+    } else {
+      call_log::open_in_browser(&self.url, cx);
+    }
     self.close(window, cx);
   }
 
@@ -1693,6 +1722,7 @@ impl CallView {
     self.audio = None;
     (self.mic_asked, self.camera_asked) = (false, false);
     self.call.leave();
+    self.log_left(cx);
     self.closing = Some(cx.spawn_in(window, async move |_, cx| {
       cx.background_executor().timer(LEAVE).await;
       let _ = cx.update(|window, _| window.remove_window());
@@ -2218,7 +2248,7 @@ pub fn open(url: &str, cx: &mut App) {
   let settings = cx.global::<Settings>();
   // A lookup link names a meeting by something other than its code, which only Meet's own page resolves.
   if !settings.meet_builtin || !settings.meet || url.contains("/lookup/") {
-    cx.open_url(url);
+    call_log::open_in_browser(url, cx);
     return;
   }
   // The demo has a made-up call, which needs no account.
@@ -2231,7 +2261,7 @@ pub fn open(url: &str, cx: &mut App) {
     Ok(call) => call,
     Err(error) => {
       tracing::warn!("the call could not be started: {error}");
-      cx.open_url(url);
+      call_log::open_in_browser(url, cx);
       return;
     },
   };
@@ -2258,7 +2288,7 @@ pub fn open(url: &str, cx: &mut App) {
         calls.0.retain(|(_, call)| call.upgrade().is_some());
         calls.0.push((window, view.downgrade()));
       },
-      Err(_) => cx.open_url(&fallback),
+      Err(_) => call_log::open_in_browser(&fallback, cx),
     });
   })
   .detach();

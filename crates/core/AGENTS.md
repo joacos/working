@@ -88,6 +88,7 @@
 ### Not tools, and why
 
 - Joining a call and sharing the screen in one: a call needs its window, which owns the microphone and the speaker, and a share needs the system's picker, which only a person answers. `start_meet` answers the link and sends no `MeetStarted`.
+- The call history and the saved meetings (`crates/app/src/call_log.rs`): the app's own list on this machine, nothing on the account.
 - A presence that sticks: the app sets presence again from its own activity settings.
 - Unblocking a space, blocking a group chat or an app, and deleting a one-to-one DM: not captured from the web client, refused by the engine.
 - Taking a thread out of Gmail's Trash and hiding calendars in the view: the core has no such write; the second is a display setting of the app.
