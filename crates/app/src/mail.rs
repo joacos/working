@@ -61,6 +61,11 @@ pub struct MailView {
   search: Entity<InputState>,
   /// The thread the arrow keys are on, by id: Enter opens it.
   pub(crate) selected: Option<String>,
+  /// The threads picked with Cmd-click (Ctrl elsewhere), Shift-click, or the row's menu, by id: what the menu and the
+  /// `u` and `e` keys act on together. One that left the list no longer counts (`MailView::picked`).
+  pub(crate) marked: HashSet<String>,
+  /// Where a Shift-click starts from: the last thread picked or opened.
+  pub(crate) anchor: Option<String>,
   list_scroll: UniformListScrollHandle,
   pub(crate) reader_scroll: ScrollHandle,
   /// Emails of the open thread whose one-line or whole look a click swapped, by id.
@@ -150,6 +155,8 @@ impl MailView {
       mailbox: Mailbox::Inbox,
       search,
       selected: None,
+      marked: HashSet::new(),
+      anchor: None,
       list_scroll: UniformListScrollHandle::new(),
       reader_scroll: ScrollHandle::new(),
       toggled: HashSet::new(),
@@ -188,7 +195,8 @@ impl MailView {
     self.search.clone()
   }
 
-  /// Gives the keyboard back from the search field, or else closes the thread open, while Mail is on screen. Answers
+  /// Gives the keyboard back from the search field, or else lets go of the threads picked, or else closes the thread
+  /// open, while Mail is on screen. Answers
   /// whether either was there to do.
   pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
     if self.store.read(cx).view != View::Mail {
@@ -206,6 +214,9 @@ impl MailView {
     if self.search.read(cx).focus_handle(cx).is_focused(window) {
       window.focus(&self.focus, cx);
       cx.notify();
+      return true;
+    }
+    if self.clear_marks(cx) {
       return true;
     }
     if self.store.read(cx).mail.open.is_none() {
@@ -273,6 +284,8 @@ impl MailView {
     self.stash_compose(cx);
     self.mailbox = mailbox.clone();
     self.selected = None;
+    self.marked.clear();
+    self.anchor = None;
     self.archived = None;
     self.list_scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
     // The thread open belongs to the list that was there.
@@ -333,6 +346,8 @@ impl MailView {
 
   pub(crate) fn open_thread(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
     self.stash_compose(cx);
+    self.marked.clear();
+    self.anchor = Some(id.clone());
     self.selected = Some(id.clone());
     window.focus(&self.focus, cx);
     self.store.update(cx, |store, cx| store.open_mail_thread(id, cx));
@@ -445,7 +460,8 @@ impl MailView {
   }
 
   /// What the toolbar says: why Gmail could not be read while the list on screen still shows (as when its older
-  /// threads did not come), with a Retry that asks for the mailbox again, or that a search is on its way. A thread
+  /// threads did not come), with a Retry that asks for the mailbox again, how many threads are picked, or that a search
+  /// is on its way. A thread
   /// that did not open says why in its own pane.
   fn status(&self, cx: &Context<Self>) -> Option<Div> {
     let mail = &self.store.read(cx).mail;
@@ -468,6 +484,10 @@ impl MailView {
           .child(line(error.clone(), RED))
           .child(retry),
       );
+    }
+    let picked = self.picked(cx).len();
+    if picked > 0 {
+      return Some(line(format!("{picked} selected"), TEXT));
     }
     match (&self.mailbox, list) {
       (Mailbox::Search(_), Some(list)) if list.loaded && list.loading => Some(line("Searching…".into(), MUTED)),
@@ -530,7 +550,9 @@ impl MailView {
     range
       .map(|ix| match list.threads.get(ix) {
         Some(thread) => {
-          let selected = open == Some(&thread.id) || self.selected.as_ref() == Some(&thread.id);
+          // While threads are picked only they stand out, so it is clear what an action reaches.
+          let selected =
+            self.marked.is_empty() && (open == Some(&thread.id) || self.selected.as_ref() == Some(&thread.id));
           self.thread_row(ix, thread, selected, cx)
         },
         None => self.more_row(list.loading, cx),
@@ -539,12 +561,15 @@ impl MailView {
   }
 
   /// One thread: the newest sender's avatar, the people, the subject, and the start of the newest email, with the time,
-  /// the star and paperclip, and the dot while it is unread. A click opens it.
+  /// the star and paperclip, and the dot while it is unread. A click opens it, or with Cmd (Ctrl elsewhere) or Shift picks it with others; a
+  /// right-click opens its menu (`MailView::thread_items`).
   fn thread_row(&self, ix: usize, thread: &MailThread, selected: bool, cx: &Context<Self>) -> AnyElement {
     let store = self.store.read(cx);
     let unread = thread.unread;
     let newest = thread.senders.last().map_or("", person);
     let id = thread.id.clone();
+    let menu_id = thread.id.clone();
+    let marked = self.marked.contains(&thread.id);
     let line = |text: String, size: Pixels, tone| {
       div()
         .truncate()
@@ -561,8 +586,26 @@ impl MailView {
       .rounded(RADIUS_LG)
       .cursor_pointer()
       .when(selected, |row| row.bg(rgb(ROW_SELECTED)))
-      .when(!selected, |row| row.hover(|s| s.bg(rgb(ROW_HOVER))))
-      .on_click(cx.listener(move |this, _, window, cx| this.open_thread(id.clone(), window, cx)))
+      .when(marked, |row| row.bg(rgb(ACCENT_BG)))
+      .when(!selected && !marked, |row| row.hover(|s| s.bg(rgb(ROW_HOVER))))
+      .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+        let held = event.modifiers();
+        if held.shift {
+          this.mark_to(&id, window, cx);
+        } else if held.secondary(cx) {
+          this.toggle_mark(&id, window, cx);
+        } else {
+          this.open_thread(id.clone(), window, cx);
+        }
+      }))
+      .on_mouse_down(
+        MouseButton::Right,
+        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+          cx.stop_propagation();
+          let items = this.thread_items(&menu_id, cx);
+          crate::menu::show(event.position, items, window, cx);
+        }),
+      )
       .child(avatar(&store.images, cx, None, None, newest, 36.))
       .child(
         v_flex()

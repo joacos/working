@@ -36,14 +36,22 @@
 - Off: `Store::stop_mail` sends `StopMail`, clears `Store::mail`, leaves the view; answers still on the way are dropped.
 - The button carries the unread inbox count in every layout and dispatches `OpenMail` (`Cmd+4`).
 
+## Picking several threads and the row menu
+
+- `MailView::marked` holds the threads picked: Cmd-click (Ctrl elsewhere) toggles one, Shift-click takes the range from `anchor` (`mail_logic::range_between`), the row menu has Select and Select all. A plain click, another mailbox, an action, or Escape lets go of them. Only those the list on screen still has count (`MailView::picked`).
+- Right-click on a row (`MailView::thread_items`): Open, Mark as read / unread, Archive (Inbox), Select, Select all, Mark all as read, Move to Trash. It acts on every thread picked when the row is one of them, else on that row alone. "All" is the list as loaded, not mail behind "Load older mail".
+- Move to Trash for several threads asks in a submenu.
+- `u` and `e` act on the threads picked too. Each thread is its own write in the core's queue: a failure undoes and reports only its own.
+
 ## Writes
 
 - A thread's emails reaching the screen with the window in front mark it read (`Event::MailMessages` in `Store::apply`), as an opened conversation does.
 
 | Action | Where | Effect |
 |---|---|---|
-| Mark as unread | reading pane head, selected row | back to the list |
-| Archive (Inbox only) | reading pane head, selected row | closes the pane, selects the next thread (`mail_logic::after_removal`) without opening it (opening marks read; Enter opens); Undo bar under the list for 8 s or until the next action |
+| Mark as read | row menu | without opening |
+| Mark as unread | reading pane head, selected row, row menu | back to the list |
+| Archive (Inbox only) | reading pane head, selected row, row menu | closes the pane, selects the next thread (`mail_logic::after_removal`) without opening it (opening marks read; Enter opens); Undo bar under the list for 8 s or until the next action |
 | Move to Trash | reading pane head only | moves the open thread to Trash, opens the next (previous at the end), which marks it read; pane closes only when the list is empty |
 | Escape | pane | closes the pane without moving the thread; the narrow pane also has a back arrow |
 | Reply / Reply all | box under the last email | Reply all only when `mail_logic::adds_people`; addressed by `gchat_core::reply_recipients` |

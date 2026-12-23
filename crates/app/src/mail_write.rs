@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use gchat_core::{MailAddress, MailBody, MailReply, Mailbox};
+use gchat_core::{MailAddress, MailBody, MailReply, MailThread, Mailbox};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
@@ -15,8 +15,9 @@ use gpui_kit::*;
 use crate::calendar::pill;
 use crate::keys;
 use crate::mail::MailView;
-use crate::mail_logic::{adds_people, after_removal, reply_line};
+use crate::mail_logic::{adds_people, after_removal, counted, range_between, reply_line};
 use crate::meet::solid_button;
+use crate::menu::MenuItem;
 use crate::theme::{ACCENT, BORDER, FONT_LG, FONT_MD, FONT_SM, MUTED, RADIUS_LG, RED, ROW_HOVER, TEXT, rgb};
 use crate::ui::{Icon, icon};
 
@@ -41,42 +42,245 @@ pub struct Draft {
   text: String,
 }
 
-/// The thread just archived, while its Undo bar shows.
+/// The threads just archived, while their Undo bar shows.
 pub struct Archived {
-  thread: String,
+  threads: Vec<String>,
   _expire: Task<()>,
 }
 
 impl MailView {
-  /// The thread an action goes to: the one open, or else the one selected.
-  fn target_thread(&self, cx: &App) -> Option<String> {
-    self.store.read(cx).mail.open.clone().or_else(|| self.selected.clone())
-  }
-
-  /// Marks a thread unread in Gmail and goes back to the list: open, the view would read it again.
-  pub(crate) fn mark_unread(&mut self, thread: String, window: &mut Window, cx: &mut Context<Self>) {
-    self.archived = None;
-    if self.store.read(cx).mail.open.as_ref() == Some(&thread) {
-      self.close_thread(window, cx);
+  /// The threads a key goes to: those picked, or else the one open, or else the one selected.
+  fn target_threads(&self, cx: &App) -> Vec<String> {
+    let picked = self.picked(cx);
+    if !picked.is_empty() {
+      return picked;
     }
-    self.store.update(cx, |store, cx| store.mark_mail(thread, false, cx));
+    let one = self.store.read(cx).mail.open.clone().or_else(|| self.selected.clone());
+    one.into_iter().collect()
   }
 
-  /// Archives a thread of the inbox, closes it when it was open, and selects the one after it (before it at the end)
-  /// without opening it: opening would mark that one read. Enter opens it. An Undo bar puts the archived one back for
-  /// a moment.
-  pub(crate) fn archive(&mut self, thread: String, window: &mut Window, cx: &mut Context<Self>) {
-    if self.mailbox != Mailbox::Inbox {
-      return;
+  // Picking several threads.
+
+  /// The threads picked that the list on screen still has, in its order.
+  pub(crate) fn picked(&self, cx: &App) -> Vec<String> {
+    if self.marked.is_empty() {
+      return Vec::new();
     }
     let threads = self.threads(cx);
+    let ids = threads.iter().map(|thread| &thread.id);
+    ids.filter(|id| self.marked.contains(*id)).cloned().collect()
+  }
+
+  /// Lets go of the threads picked. Answers whether there were any.
+  pub(crate) fn clear_marks(&mut self, cx: &mut Context<Self>) -> bool {
+    let any = !self.picked(cx).is_empty();
+    self.marked.clear();
+    if any {
+      cx.notify();
+    }
+    any
+  }
+
+  /// Cmd-click (Ctrl elsewhere): picks a thread, or lets go of it. The first one picked joins the thread already
+  /// selected, as in the system's lists.
+  pub(crate) fn toggle_mark(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    if self.picked(cx).is_empty() {
+      self.marked.clear();
+      self.marked.extend(self.selected.clone());
+    }
+    if !self.marked.remove(id) {
+      self.marked.insert(id.to_string());
+    }
+    self.anchor = Some(id.to_string());
+    window.focus(&self.focus, cx);
+    cx.notify();
+  }
+
+  /// Shift-click: picks every thread from the last one picked or opened to this one.
+  pub(crate) fn mark_to(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    let threads = self.threads(cx);
     let ids: Vec<&str> = threads.iter().map(|thread| thread.id.as_str()).collect();
-    let next = after_removal(&ids, &thread);
-    if self.store.read(cx).mail.open.as_ref() == Some(&thread) {
+    let anchor = self.anchor.as_deref().or(self.selected.as_deref());
+    self.marked = range_between(&ids, anchor, id).into_iter().collect();
+    window.focus(&self.focus, cx);
+    cx.notify();
+  }
+
+  /// What a right-click on a thread's row offers: for that thread, or for all those picked when it is one of them;
+  /// then what goes for the whole list. The list is what is loaded: older mail behind "Load older mail" is not in it.
+  pub(crate) fn thread_items(&mut self, id: &str, cx: &mut Context<Self>) -> Vec<MenuItem> {
+    // On a thread that is not picked, the menu is for it alone.
+    if !self.marked.contains(id) {
+      self.clear_marks(cx);
+    }
+    let threads = self.threads(cx);
+    let picked = !self.marked.is_empty();
+    let on: Vec<&MailThread> = threads
+      .iter()
+      .filter(|thread| {
+        if picked {
+          self.marked.contains(&thread.id)
+        } else {
+          thread.id == id
+        }
+      })
+      .collect();
+    let ids = |keep: fn(&MailThread) -> bool| -> Vec<String> {
+      on.iter()
+        .filter(|thread| keep(thread))
+        .map(|thread| thread.id.clone())
+        .collect()
+    };
+    let view = cx.weak_entity();
+    let act = |label: String, ids: Vec<String>, run: fn(&mut Self, Vec<String>, &mut Window, &mut Context<Self>)| {
+      let view = view.clone();
+      MenuItem::new(label, move |window, cx| {
+        view.update(cx, |this, cx| run(this, ids.clone(), window, cx)).ok();
+      })
+    };
+    let (all, unread, read) = (ids(|_| true), ids(|thread| thread.unread), ids(|thread| !thread.unread));
+    let mut items = Vec::new();
+    if all.len() == 1 {
+      items.push(act("Open".into(), all.clone(), |this, ids, window, cx| {
+        if let Some(id) = ids.into_iter().next() {
+          this.open_thread(id, window, cx);
+        }
+      }));
+    }
+    if !unread.is_empty() {
+      items.push(act(
+        counted(unread.len(), "Mark as read", "Mark # as read"),
+        unread,
+        Self::mark_read,
+      ));
+    }
+    if !read.is_empty() {
+      items.push(act(
+        counted(read.len(), "Mark as unread", "Mark # as unread"),
+        read,
+        Self::mark_unread,
+      ));
+    }
+    if self.mailbox == Mailbox::Inbox {
+      items.push(act(counted(all.len(), "Archive", "Archive #"), all.clone(), Self::archive));
+    }
+    if picked {
+      items.push(
+        act("Clear selection".into(), Vec::new(), |this, _, _, cx| {
+          this.clear_marks(cx);
+        })
+        .separated(),
+      );
+    } else {
+      items.push(
+        act("Select".into(), all.clone(), |this, ids, window, cx| {
+          this.marked = ids.into_iter().collect();
+          this.anchor = this.marked.iter().next().cloned();
+          window.focus(&this.focus, cx);
+          cx.notify();
+        })
+        .separated(),
+      );
+    }
+    let listed: Vec<String> = threads.iter().map(|thread| thread.id.clone()).collect();
+    items.push(act("Select all".into(), listed, |this, ids, window, cx| {
+      this.marked = ids.into_iter().collect();
+      window.focus(&this.focus, cx);
+      cx.notify();
+    }));
+    let news: Vec<String> = threads
+      .iter()
+      .filter(|thread| thread.unread)
+      .map(|thread| thread.id.clone())
+      .collect();
+    if !news.is_empty() {
+      items.push(act(format!("Mark all as read ({})", news.len()), news, Self::mark_read));
+    }
+    let count = all.len();
+    let trash = act(counted(count, "Move to Trash", "Move # to Trash"), all, Self::trash_listed).danger();
+    // Several at once ask first, as a second step beside the menu.
+    items.push(if count == 1 {
+      trash.separated()
+    } else {
+      MenuItem::submenu("Move to Trash", vec![trash]).danger().separated()
+    });
+    items
+  }
+
+  /// Marks threads read in Gmail, without opening them.
+  pub(crate) fn mark_read(&mut self, threads: Vec<String>, _: &mut Window, cx: &mut Context<Self>) {
+    self.archived = None;
+    self.marked.clear();
+    self.store.update(cx, |store, cx| {
+      for thread in threads {
+        store.mark_mail(thread, true, cx);
+      }
+    });
+    cx.notify();
+  }
+
+  /// Marks threads unread in Gmail and goes back to the list when one is open: the view would read it again.
+  pub(crate) fn mark_unread(&mut self, threads: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+    self.archived = None;
+    self.marked.clear();
+    self.close_if_open(&threads, window, cx);
+    self.store.update(cx, |store, cx| {
+      for thread in threads {
+        store.mark_mail(thread, false, cx);
+      }
+    });
+    cx.notify();
+  }
+
+  fn close_if_open(&mut self, threads: &[String], window: &mut Window, cx: &mut Context<Self>) {
+    if self
+      .store
+      .read(cx)
+      .mail
+      .open
+      .as_ref()
+      .is_some_and(|open| threads.contains(open))
+    {
       self.close_thread(window, cx);
     }
-    self.store.update(cx, |store, cx| store.archive_mail(thread.clone(), true, cx));
-    self.selected.clone_from(&next);
+  }
+
+  /// Threads are about to leave the list: closes the one open when it is among them, and selects the one after them
+  /// (before them at the end) without opening it: opening would mark that one read. A selection that stays is kept.
+  fn leave_list(&mut self, leaving: &[String], window: &mut Window, cx: &mut Context<Self>) {
+    self.marked.clear();
+    self.close_if_open(leaving, window, cx);
+    if self.selected.as_ref().is_none_or(|selected| leaving.contains(selected)) {
+      let threads = self.threads(cx);
+      let ids: Vec<&str> = threads.iter().map(|thread| thread.id.as_str()).collect();
+      self.selected = after_removal(&ids, leaving);
+    }
+  }
+
+  /// Moves threads to Gmail's Trash from the list's menu. No other thread opens. Gmail empties its Trash after 30 days.
+  fn trash_listed(&mut self, threads: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+    self.archived = None;
+    self.leave_list(&threads, window, cx);
+    self.store.update(cx, |store, cx| {
+      for thread in threads {
+        store.trash_mail(thread, cx);
+      }
+    });
+    cx.notify();
+  }
+
+  /// Archives threads of the inbox (`leave_list` says what is selected then; Enter opens it). An Undo bar puts them
+  /// back for a moment.
+  pub(crate) fn archive(&mut self, threads: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+    if self.mailbox != Mailbox::Inbox || threads.is_empty() {
+      return;
+    }
+    self.leave_list(&threads, window, cx);
+    self.store.update(cx, |store, cx| {
+      for thread in &threads {
+        store.archive_mail(thread.clone(), true, cx);
+      }
+    });
     let expire = cx.spawn(async move |this, cx| {
       cx.background_executor().timer(UNDO_FOR).await;
       this
@@ -86,16 +290,18 @@ impl MailView {
         })
         .ok();
     });
-    self.archived = Some(Archived { thread, _expire: expire });
+    self.archived = Some(Archived { threads, _expire: expire });
     cx.notify();
   }
 
-  /// Undo: the thread just archived goes back into the inbox.
+  /// Undo: the threads just archived go back into the inbox.
   fn undo_archive(&mut self, cx: &mut Context<Self>) {
     if let Some(archived) = self.archived.take() {
-      self
-        .store
-        .update(cx, |store, cx| store.archive_mail(archived.thread, false, cx));
+      self.store.update(cx, |store, cx| {
+        for thread in archived.threads {
+          store.archive_mail(thread, false, cx);
+        }
+      });
     }
   }
 
@@ -106,7 +312,7 @@ impl MailView {
     self.archived = None;
     let threads = self.threads(cx);
     let ids: Vec<&str> = threads.iter().map(|thread| thread.id.as_str()).collect();
-    let next = after_removal(&ids, &thread);
+    let next = after_removal(&ids, std::slice::from_ref(&thread));
     self.store.update(cx, |store, cx| store.trash_mail(thread, cx));
     if let Some(next) = next {
       self.open_thread(next, window, cx);
@@ -310,13 +516,13 @@ impl MailView {
     }
     match stroke.key.as_str() {
       "c" => self.open_compose(window, cx),
-      "u" => match self.target_thread(cx) {
-        Some(thread) => self.mark_unread(thread, window, cx),
-        None => return,
+      "u" => match self.target_threads(cx) {
+        threads if threads.is_empty() => return,
+        threads => self.mark_unread(threads, window, cx),
       },
-      "e" if self.mailbox == Mailbox::Inbox => match self.target_thread(cx) {
-        Some(thread) => self.archive(thread, window, cx),
-        None => return,
+      "e" if self.mailbox == Mailbox::Inbox => match self.target_threads(cx) {
+        threads if threads.is_empty() => return,
+        threads => self.archive(threads, window, cx),
       },
       "r" | "a" if self.store.read(cx).mail.open.is_some() => self.open_reply(stroke.key == "a", window, cx),
       _ => return,
@@ -457,7 +663,7 @@ impl MailView {
         action_button("mail-unread", Icon::Mail, format!("Mark as unread ({})", keys::text("u"))).on_click(
           cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();
-            this.mark_unread(unread.clone(), window, cx);
+            this.mark_unread(vec![unread.clone()], window, cx);
           }),
         ),
       )
@@ -466,7 +672,7 @@ impl MailView {
           action_button("mail-archive", Icon::Archive, format!("Archive ({})", keys::text("e"))).on_click(cx.listener(
             move |this, _, window, cx| {
               cx.stop_propagation();
-              this.archive(archived.clone(), window, cx);
+              this.archive(vec![archived.clone()], window, cx);
             },
           )),
         )
@@ -609,7 +815,7 @@ impl MailView {
   /// The slim bar under the list while a thread just archived can come back. It fades in as it comes; another archive
   /// while it shows keeps it as it is.
   pub(crate) fn undo_bar(&self, cx: &Context<Self>) -> Option<AnimationElement<Div>> {
-    self.archived.as_ref()?;
+    let archived = self.archived.as_ref()?.threads.len();
     let bar = h_flex()
       .flex_shrink_0()
       .h(px(40.))
@@ -620,7 +826,7 @@ impl MailView {
       .border_color(rgb(BORDER))
       .text_size(FONT_MD)
       .text_color(rgb(TEXT))
-      .child(div().flex_1().child("Archived"))
+      .child(div().flex_1().child(counted(archived, "Archived", "Archived #")))
       .child(
         pill("mail-undo")
           .child("Undo")

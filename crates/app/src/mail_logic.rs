@@ -202,14 +202,37 @@ pub fn adds_people(one: (&[MailAddress], &[MailAddress]), all: (&[MailAddress], 
     .any(|person| !reached.contains(&person.email.to_lowercase()))
 }
 
-/// The thread to select once thread `gone` leaves a list of `ids` (newest first): the one after it, or at the end the
-/// one before it; none when it was alone or is not listed.
-pub fn after_removal(ids: &[&str], gone: &str) -> Option<String> {
-  let at = ids.iter().position(|id| *id == gone)?;
-  ids
-    .get(at + 1)
-    .or_else(|| at.checked_sub(1).and_then(|before| ids.get(before)))
+/// The thread to select once the threads `gone` leave a list of `ids` (newest first): the first that stays after the
+/// first of them, or at the end the one before it; none when none stays or none of them is listed.
+pub fn after_removal(ids: &[&str], gone: &[String]) -> Option<String> {
+  let leaves = |id: &&&str| gone.iter().any(|gone| gone == **id);
+  let at = ids.iter().position(|id| leaves(&id))?;
+  let (before, after) = ids.split_at(at);
+  after
+    .iter()
+    .find(|id| !leaves(id))
+    .or_else(|| before.last())
     .map(|id| (*id).to_string())
+}
+
+/// The threads a Shift-click on `to` picks in a list of `ids`: from `anchor` to it, both included, whichever is first;
+/// `to` alone without an anchor in the list, and nothing when `to` is not listed.
+pub fn range_between(ids: &[&str], anchor: Option<&str>, to: &str) -> Vec<String> {
+  let place = |wanted: &str| ids.iter().position(|id| *id == wanted);
+  let Some(to) = place(to) else {
+    return Vec::new();
+  };
+  let from = anchor.and_then(place).unwrap_or(to);
+  ids[from.min(to)..=from.max(to)].iter().map(|id| (*id).to_string()).collect()
+}
+
+/// A menu choice for `count` threads: `one` for one, else `many` with the number in place of `#`.
+pub fn counted(count: usize, one: &str, many: &str) -> String {
+  if count == 1 {
+    one.to_string()
+  } else {
+    many.replace('#', &count.to_string())
+  }
 }
 
 /// A file size as a person reads it: `512 B`, `14 KB`, `3.2 MB`.
@@ -707,10 +730,37 @@ mod write_tests {
   #[test]
   fn an_archive_moves_the_selection_down_or_at_the_end_up() {
     let ids = ["t1", "t2", "t3"];
-    assert_eq!(after_removal(&ids, "t1").as_deref(), Some("t2"));
-    assert_eq!(after_removal(&ids, "t3").as_deref(), Some("t2"));
-    assert_eq!(after_removal(&["t1"], "t1"), None);
-    assert_eq!(after_removal(&ids, "t9"), None);
+    let after = |ids: &[&str], gone: &[&str]| {
+      let gone: Vec<String> = gone.iter().map(|id| (*id).to_string()).collect();
+      after_removal(ids, &gone)
+    };
+    assert_eq!(after(&ids, &["t1"]).as_deref(), Some("t2"));
+    assert_eq!(after(&ids, &["t3"]).as_deref(), Some("t2"));
+    assert_eq!(after(&["t1"], &["t1"]), None);
+    assert_eq!(after(&ids, &["t9"]), None);
+    // Several at once: never one that leaves too, in whatever order they were picked.
+    assert_eq!(after(&ids, &["t2", "t1"]).as_deref(), Some("t3"));
+    assert_eq!(after(&ids, &["t3", "t2"]).as_deref(), Some("t1"));
+    assert_eq!(after(&["t1", "t2", "t3", "t4"], &["t1", "t3"]).as_deref(), Some("t2"));
+    assert_eq!(after(&ids, &ids), None);
+  }
+
+  #[test]
+  fn a_shift_click_picks_from_the_anchor_either_way() {
+    let ids = ["t1", "t2", "t3", "t4"];
+    assert_eq!(range_between(&ids, Some("t2"), "t4"), ["t2", "t3", "t4"]);
+    assert_eq!(range_between(&ids, Some("t3"), "t1"), ["t1", "t2", "t3"]);
+    assert_eq!(range_between(&ids, Some("t2"), "t2"), ["t2"]);
+    // No anchor, or one that left the list.
+    assert_eq!(range_between(&ids, None, "t3"), ["t3"]);
+    assert_eq!(range_between(&ids, Some("t9"), "t3"), ["t3"]);
+    assert_eq!(range_between(&ids, Some("t1"), "t9"), Vec::<String>::new());
+  }
+
+  #[test]
+  fn a_choice_for_several_threads_says_how_many() {
+    assert_eq!(counted(1, "Archive", "Archive #"), "Archive");
+    assert_eq!(counted(12, "Mark as read", "Mark # as read"), "Mark 12 as read");
   }
 }
 
