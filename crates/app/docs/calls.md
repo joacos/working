@@ -14,6 +14,7 @@ A Meet call is `gchat_meet::Call` in its own window (`call.rs`), with no web pag
 
 - The `RenderImage` a new one replaces goes back to GPUI through `cx.drop_image`; otherwise GPUI keeps every picture it drew.
 - A picture bigger than its room is downscaled with a filter first, off the main thread (`render_image`, `fitted`). Drawn as it comes, GPUI skips pixels and a shared Retina screen reads jagged.
+- The decoded picture is kept beside the drawn one (`Shown`) and fitted again when its room changes (`refit`): a still screen sends nothing new, and a copy made for a smaller window reads pixelated.
 
 ## Own camera (`call_camera.rs`)
 

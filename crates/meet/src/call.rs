@@ -4,7 +4,7 @@
 //! voices Meet mixes and the picture being watched, and carries the data channels. A shared screen is a second
 //! device of the same person on a second connection, which only sends.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -118,6 +118,8 @@ struct Shared {
   own: Mutex<Vec<String>>,
   /// The devices in the meeting that are shared screens, in the order they came.
   screens: Mutex<Vec<String>>,
+  /// The devices in the meeting, screens and people: what a stream is asked for as depends on its device.
+  known: Mutex<HashSet<String>>,
   /// The SSRC each receiving video section of the connection is given, in the sections' order.
   slots: Mutex<[Option<u32>; PICTURES]>,
   /// When each voice stream was last loud.
@@ -187,7 +189,10 @@ impl Shared {
           };
           // Meet does not always end the streams of a device that left: a screen that is gone would stay the
           // one to watch.
-          if !*here {
+          if *here {
+            locked(&self.known).insert(name.clone());
+          } else {
+            locked(&self.known).remove(name);
             locked(&self.streams).retain(|_, stream| stream.device != *name);
             // Meet took this person's own shared screen out: a share that still looked on would show nobody.
             // A device not yet let in is not here either, so only one that was.
@@ -204,13 +209,16 @@ impl Shared {
   }
 
   /// The pictures to watch, at most `PICTURES`, each with whether it is a shared screen: the screens that are on
-  /// and not this person's own, the one shared last first, then the cameras that are on.
+  /// and not this person's own, the one shared last first, then the cameras that are on. A stream Meet told of
+  /// before its device waits for it: a picture keeps the size it was first asked for at, and a screen taken for a
+  /// camera would stay at a camera's.
   fn wanted(&self) -> Vec<(Stream, bool)> {
     let own = locked(&self.own).clone();
     let screens = locked(&self.screens).clone();
+    let known = locked(&self.known).clone();
     let mut wanted: Vec<(Option<usize>, Stream)> = locked(&self.streams)
       .values()
-      .filter(|stream| stream.video && !stream.off && !own.contains(&stream.device))
+      .filter(|stream| stream.video && !stream.off && known.contains(&stream.device) && !own.contains(&stream.device))
       .map(|stream| (screens.iter().position(|screen| *screen == stream.device), stream.clone()))
       .collect();
     // A screen's place counts from the newest; a camera has none and comes after every screen.
@@ -1128,6 +1136,7 @@ async fn call(mut start: Start) -> Result<()> {
     streams: Mutex::default(),
     own: Mutex::default(),
     screens: Mutex::default(),
+    known: Mutex::default(),
     slots: Mutex::default(),
     loud: Mutex::default(),
     changed: Notify::new(),
@@ -1216,4 +1225,58 @@ async fn call(mut start: Start) -> Result<()> {
   }
   main.leave().await;
   result
+}
+
+#[cfg(test)]
+mod tests {
+  use std::sync::atomic::{AtomicBool, AtomicU8};
+  use std::sync::{Arc, Mutex};
+
+  use gchat_core::meet::frames::{Change, Stream};
+  use tokio::sync::{Notify, mpsc};
+
+  use super::Shared;
+
+  #[test]
+  fn a_stream_told_of_before_its_device_waits_for_it() {
+    let shared = Shared {
+      events: flume::unbounded().0,
+      heard: mpsc::unbounded_channel().0,
+      pictures: flume::bounded(1).0,
+      level_id: AtomicU8::new(0),
+      streams: Mutex::default(),
+      own: Mutex::default(),
+      screens: Mutex::default(),
+      known: Mutex::default(),
+      slots: Mutex::default(),
+      loud: Mutex::default(),
+      changed: Notify::new(),
+      hand: Mutex::default(),
+      notes: Mutex::default(),
+      transcript: Mutex::default(),
+      lost: mpsc::unbounded_channel().0,
+      gone: Arc::new(AtomicBool::new(false)),
+    };
+    let device = |here| Change::Device {
+      name: "spaces/a/devices/4".into(),
+      person: "Riley Brooks".into(),
+      picture: String::new(),
+      here,
+      waiting: false,
+      presentation: true,
+    };
+    shared.tell(vec![Change::Stream(Stream {
+      video: true,
+      ssrc: 41,
+      again: 42,
+      device: "spaces/a/devices/4".into(),
+      off: false,
+    })]);
+    assert_eq!(shared.wanted(), Vec::new());
+    // Once its device is known it is watched, as the screen it is.
+    shared.tell(vec![device(true)]);
+    assert!(matches!(shared.wanted().as_slice(), [(stream, true)] if stream.ssrc == 41));
+    shared.tell(vec![device(false)]);
+    assert_eq!(shared.wanted(), Vec::new());
+  }
 }

@@ -48,6 +48,10 @@ const LEAVE: Duration = Duration::from_secs(3);
 const SEND: Duration = Duration::from_secs(8);
 /// How often the microphone's meter is read.
 const METER: Duration = Duration::from_millis(100);
+/// How long after their room changed the pictures are fitted to it again.
+const REFIT: Duration = Duration::from_millis(150);
+/// The share of the display a call window opens at: a shared screen needs the room to be read.
+const WINDOW_SHARE: f32 = 0.85;
 /// A person's picture on the stage, where nobody shares a screen.
 const TILE_SIZE: f32 = 72.0;
 /// A person's camera on the stage, in their picture's place.
@@ -257,7 +261,9 @@ struct CallView {
   speaking: bool,
   /// The pictures of the call, each under the device that sends it and as last decoded: the screens people
   /// share and their cameras.
-  pictures: Vec<(String, Arc<RenderImage>)>,
+  pictures: Vec<Shown>,
+  /// Fits the pictures again after their room changed: see `refit`.
+  refitting: Option<Task<()>>,
   /// The room the stage has, in device pixels, and how many of those a point is, as last drawn.
   stage: (u32, u32),
   scale: f32,
@@ -323,13 +329,27 @@ fn fitted(size: (u32, u32), room: (u32, u32)) -> Option<(u32, u32)> {
   Some((side(size.0), side(size.1)))
 }
 
+/// A picture of the call as shown, with what it was made from: a still screen sends nothing new when its room
+/// changes, so it is fitted again from here.
+struct Shown {
+  /// The device that sends it.
+  device: String,
+  image: Arc<RenderImage>,
+  source: Arc<Picture>,
+  /// The room `image` was fitted to, in device pixels.
+  room: (u32, u32),
+}
+
 /// A decoded picture as GPUI draws one, made to fit `room` (device pixels) when it is bigger. Its bytes are
 /// already in the order GPUI keeps them.
-fn render_image(picture: Picture, room: (u32, u32)) -> Option<Arc<RenderImage>> {
-  let mut pixels = image::RgbaImage::from_raw(picture.width, picture.height, picture.bgra)?;
-  if let Some((width, height)) = fitted((picture.width, picture.height), room) {
-    pixels = image::imageops::resize(&pixels, width, height, image::imageops::FilterType::CatmullRom);
-  }
+fn render_image(picture: &Picture, room: (u32, u32)) -> Option<Arc<RenderImage>> {
+  let (width, height) = (picture.width, picture.height);
+  let pixels = if let Some((to_width, to_height)) = fitted((width, height), room) {
+    let whole = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(width, height, &picture.bgra)?;
+    image::imageops::resize(&whole, to_width, to_height, image::imageops::FilterType::CatmullRom)
+  } else {
+    image::RgbaImage::from_raw(width, height, picture.bgra.clone())?
+  };
   Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
 }
 
@@ -358,16 +378,23 @@ impl CallView {
     let pictures = call.pictures().clone();
     let pictures = cx.spawn_in(window, async move |this, cx| {
       while let Ok(picture) = pictures.recv_async().await {
-        let device = picture.device.clone();
-        let Ok(room) = this.update(cx, |this, _| this.room(&device)) else {
+        let source = Arc::new(picture);
+        let Ok(room) = this.update(cx, |this, _| this.room(&source.device)) else {
           break;
         };
         // Off the main thread: a Retina screen is millions of pixels to filter.
-        let image = cx.background_executor().spawn(async move { render_image(picture, room) }).await;
+        let from = source.clone();
+        let image = cx.background_executor().spawn(async move { render_image(&from, room) }).await;
         let Some(image) = image else {
           continue;
         };
-        cx.update(|window, cx| this.update(cx, |this, cx| this.show(device, image, window, cx)))
+        let shown = Shown {
+          device: source.device.clone(),
+          image,
+          source,
+          room,
+        };
+        cx.update(|window, cx| this.update(cx, |this, cx| this.show(shown, window, cx)))
           .ok();
       }
     });
@@ -435,6 +462,7 @@ impl CallView {
       logged: None,
       speaking: false,
       pictures: Vec::new(),
+      refitting: None,
       stage: (0, 0),
       scale: 1.,
       _images: cx.observe(&cx.global::<Images>().tick().clone(), |_, _, cx| cx.notify()),
@@ -846,29 +874,69 @@ impl CallView {
     (side(CAMERA_TILE.0), side(CAMERA_TILE.1))
   }
 
-  /// Shows the newest picture `device` sent. The one it replaces is given back to GPUI, which would keep every
+  /// Shows the newest picture a device sent. The one it replaces is given back to GPUI, which would keep every
   /// picture it ever drew.
-  fn show(&mut self, device: String, picture: Arc<RenderImage>, window: &mut Window, cx: &mut Context<Self>) {
+  fn show(&mut self, new: Shown, window: &mut Window, cx: &mut Context<Self>) {
     // A picture that was still on its way when its screen or camera went off.
-    if !self.roster.shows(&device) {
+    if !self.roster.shows(&new.device) {
       return;
     }
-    if let Some((_, shown)) = self.pictures.iter_mut().find(|(sender, _)| *sender == device) {
-      cx.drop_image(std::mem::replace(shown, picture), Some(window));
+    if let Some(shown) = self.pictures.iter_mut().find(|shown| shown.device == new.device) {
+      cx.drop_image(std::mem::replace(shown, new).image, Some(window));
     } else {
-      self.pictures.push((device, picture));
+      self.pictures.push(new);
     }
     cx.notify();
+  }
+
+  /// Fits the pictures again whose room is no longer the one they were made for: the window was resized, a panel
+  /// opened or closed, another screen came or went. A moment later, so a window being dragged is fitted once.
+  fn refit(&mut self, cx: &mut Context<Self>) {
+    if self.refitting.is_some() || self.pictures.iter().all(|shown| shown.room == self.room(&shown.device)) {
+      return;
+    }
+    self.refitting = Some(cx.spawn(async move |this, cx| {
+      cx.background_executor().timer(REFIT).await;
+      let stale = this.update(cx, |this, _| {
+        this
+          .pictures
+          .iter()
+          .map(|shown| (shown.source.clone(), shown.room, this.room(&shown.device)))
+          .filter(|(_, was, room)| was != room)
+          .collect::<Vec<_>>()
+      });
+      for (source, _, room) in stale.unwrap_or_default() {
+        let from = source.clone();
+        let image = cx.background_executor().spawn(async move { render_image(&from, room) }).await;
+        this
+          .update(cx, |this, cx| {
+            // A newer picture may have come meanwhile, which stays.
+            if let Some(shown) = this.pictures.iter_mut().find(|shown| Arc::ptr_eq(&shown.source, &source)) {
+              shown.room = room;
+              if let Some(image) = image {
+                cx.drop_image(std::mem::replace(&mut shown.image, image), None);
+              }
+            }
+          })
+          .ok();
+      }
+      this
+        .update(cx, |this, cx| {
+          this.refitting = None;
+          cx.notify();
+        })
+        .ok();
+    }));
   }
 
   /// Takes away the pictures of screens and cameras that went off.
   fn prune(&mut self, window: &mut Window, cx: &mut Context<Self>) {
     let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pictures)
       .into_iter()
-      .partition(|(device, _)| self.roster.shows(device));
+      .partition(|shown| self.roster.shows(&shown.device));
     self.pictures = kept;
-    for (_, picture) in gone {
-      cx.drop_image(picture, Some(window));
+    for shown in gone {
+      cx.drop_image(shown.image, Some(window));
     }
   }
 
@@ -876,8 +944,8 @@ impl CallView {
     self
       .pictures
       .iter()
-      .find(|(sender, _)| sender == device)
-      .map(|(_, picture)| picture)
+      .find(|shown| shown.device == device)
+      .map(|shown| &shown.image)
   }
 
   /// A chat message the call told of; `sender` is empty for the user's own. While the panel shows, every
@@ -1064,7 +1132,10 @@ impl CallView {
         let Ok(room) = this.update(cx, |this, _| this.room("")) else {
           break;
         };
-        let image = cx.background_executor().spawn(async move { render_image(picture, room) }).await;
+        let image = cx
+          .background_executor()
+          .spawn(async move { render_image(&picture, room) })
+          .await;
         let shown = this.update(cx, |this, cx| {
           // A picture that was on its way when the camera went off.
           if this.camera.is_some() {
@@ -2213,6 +2284,7 @@ impl Render for CallView {
       room(width - if side.is_some() { panel } else { 0. }),
       room(viewport.height.as_f32() - TOP_BAR_HEIGHT - doors - if native { CONTROLS_HEIGHT } else { 0. }),
     );
+    self.refit(cx);
     v_flex()
       .size_full()
       .bg(rgb(BG))
@@ -2268,8 +2340,12 @@ pub fn open(url: &str, cx: &mut App) {
   let url = url.to_string();
   let fallback = url.clone();
   // The call opens on the screen the active window is on. Bounds are relative to their display, so both name it.
-  let display_id = cx.active_display().map(|display| display.id());
-  let bounds = Bounds::centered(display_id, size(px(1100.), px(720.)), cx);
+  let display = cx.active_display();
+  let display_id = display.as_ref().map(|display| display.id());
+  let opens_at = display.map_or(size(px(1100.), px(720.)), |display| {
+    display.visible_bounds().size.map(|length| length * WINDOW_SHARE)
+  });
+  let bounds = Bounds::centered(display_id, opens_at, cx);
   let mut options = WindowOptions {
     window_bounds: Some(WindowBounds::Windowed(bounds)),
     display_id,

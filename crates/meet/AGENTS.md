@@ -17,7 +17,7 @@
 
 - Meet's servers never send a session description: `MediaSession::answer` writes it.
 - A watched picture comes under its sender's own SSRC, so watching one renegotiates the connection with that SSRC in the answer (`call::watch`).
-- The call watches up to `PICTURES` at once: other people's shared screens, newest first, then their cameras.
+- The call watches up to `PICTURES` at once: other people's shared screens, newest first, then their cameras. A stream waits for its device to be told of (`Shared::known`): a screen asked for at a camera's size would stay at it.
 - Each watched picture keeps its own receiving video section while it is watched (`Shared::slots`): moving a picture to another section makes its stream start over.
 - Meet mixes voices into three streams (SSRC 6666 and up) and names the speakers in each packet's contributing sources, with the loudness extension: that is who speaks (`call::hear`).
 - `voice::Player` is the jitter buffer. A lost packet comes from the copy in the next one (RED), its error correction, or the decoder's guess. A stream that runs dry is late, not lost: it waits, never skips what was said, and holds more from then on (`Stream::depth`, thresholds are constants in `voice.rs`). `WORKING_TRACE=1` prints its counts every 10 seconds.
